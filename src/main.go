@@ -9,7 +9,10 @@
 //   - uses gVisor netstack as the TUN device, so no kernel interface is
 //     needed at all;
 //   - forwards local TCP ports through the tunnel (ADB to the phone, plus
-//     the WG panel for testing).
+//     the WG panel for testing);
+//   - serves a SOCKS5 proxy on 127.0.0.1:18000 as a generic gateway into
+//     the tunnel, so ANY tunnel IP:port (e.g. SSH to 10.200.200.1:22)
+//     works without adding a forward per port.
 //
 // The private key is read from the wg config file and never logged.
 package main
@@ -325,6 +328,115 @@ func forwardTCP(listenAddr string, tnet *netstack.Net, target netip.AddrPort) {
 }
 
 // ---------------------------------------------------------------------------
+// SOCKS5 proxy through the tunnel (generic gateway, no per-port forwards).
+// One listener on 127.0.0.1:18000: any TCP target inside the tunnel
+// (10.200.200.0/24) can be reached via SOCKS5, e.g. SSH:
+//   ssh -o ProxyCommand="nc -X 5 -x 127.0.0.1:18000 %h %p" root@10.200.200.1
+// Only IP literals are supported (no domain names: there is no DNS client
+// in the netstack, and public names would not route through the tunnel
+// anyway). No authentication (localhost only, same as the other forwards).
+// ---------------------------------------------------------------------------
+
+func serveSOCKS5(listenAddr string, tnet *netstack.Net) {
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		log.Fatalf("socks5 listen %s: %v", listenAddr, err)
+	}
+	log.Printf("socks5 proxy on %s (tunnel gateway)", listenAddr)
+	for {
+		client, err := ln.Accept()
+		if err != nil {
+			log.Printf("socks5 accept %s: %v", listenAddr, err)
+			continue
+		}
+		go handleSOCKS5(client, tnet)
+	}
+}
+
+func socks5Fail(c net.Conn, rep byte) {
+	// VER REP RSV ATYP(IPv4) BND.ADDR(0.0.0.0) BND.PORT(0)
+	c.Write([]byte{0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+}
+
+func handleSOCKS5(client net.Conn, tnet *netstack.Net) {
+	defer client.Close()
+	// Greeting: VER NMETHODS METHODS
+	hdr := make([]byte, 2)
+	if _, err := io.ReadFull(client, hdr); err != nil || hdr[0] != 0x05 {
+		return
+	}
+	methods := make([]byte, int(hdr[1]))
+	if _, err := io.ReadFull(client, methods); err != nil {
+		return
+	}
+	// No authentication.
+	if _, err := client.Write([]byte{0x05, 0x00}); err != nil {
+		return
+	}
+	// Request: VER CMD RSV ATYP DST.ADDR DST.PORT
+	req := make([]byte, 4)
+	if _, err := io.ReadFull(client, req); err != nil || req[0] != 0x05 {
+		return
+	}
+	if req[1] != 0x01 { // only CONNECT
+		socks5Fail(client, 0x07)
+		return
+	}
+	var ip netip.Addr
+	switch req[3] {
+	case 0x01: // IPv4
+		b := make([]byte, 4)
+		if _, err := io.ReadFull(client, b); err != nil {
+			return
+		}
+		ip, _ = netip.AddrFromSlice(b)
+	case 0x04: // IPv6
+		b := make([]byte, 16)
+		if _, err := io.ReadFull(client, b); err != nil {
+			return
+		}
+		ip, _ = netip.AddrFromSlice(b)
+	case 0x03: // domain: not supported (no DNS through the tunnel)
+		socks5Fail(client, 0x08)
+		return
+	default:
+		socks5Fail(client, 0x08)
+		return
+	}
+	if !ip.IsValid() {
+		socks5Fail(client, 0x08)
+		return
+	}
+	portBytes := make([]byte, 2)
+	if _, err := io.ReadFull(client, portBytes); err != nil {
+		return
+	}
+	port := int(binary.BigEndian.Uint16(portBytes))
+	target := netip.AddrPortFrom(ip, uint16(port))
+	remote, err := tnet.DialTCPAddrPort(target)
+	if err != nil {
+		log.Printf("socks5 dial %s: %v", target, err)
+		socks5Fail(client, 0x05)
+		return
+	}
+	defer remote.Close()
+	// Success reply (BND.ADDR 0.0.0.0:0).
+	if _, err := client.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+		return
+	}
+	done := make(chan struct{}, 2)
+	go func() {
+		io.Copy(remote, client)
+		done <- struct{}{}
+	}()
+	go func() {
+		io.Copy(client, remote)
+		done <- struct{}{}
+	}()
+	<-done
+}
+
+// ---------------------------------------------------------------------------
 // Main.
 // ---------------------------------------------------------------------------
 
@@ -382,6 +494,9 @@ func main() {
 	// Local forwards through the tunnel.
 	go forwardTCP("127.0.0.1:15555", tnet, netip.MustParseAddrPort("10.200.200.3:5555")) // ADB (phone)
 	go forwardTCP("127.0.0.1:18088", tnet, netip.MustParseAddrPort("10.200.200.1:8088")) // WG panel
+
+	// Generic SOCKS5 gateway into the tunnel (no per-port forwards needed).
+	go serveSOCKS5("127.0.0.1:18000", tnet)
 
 	// Status endpoint (private key stripped).
 	http.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {

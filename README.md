@@ -33,6 +33,7 @@ Muse VPS                          Cloud D (217.216.146.111)
 │  - forward lokal:    │          │                                   │
 │    15555 → HP :5555  │          │ wg0 peers:                        │
 │    18088 → panel     │          │  .2 MikroTik  .3 HP  .4 Muse-A…  │
+│    18000 → SOCKS5    │          │                                   │
 └──────────────────────┘          └───────────────────────────────────┘
 ```
 
@@ -103,6 +104,38 @@ Forward lokal yang disediakan wgtcp:
 | `127.0.0.1:15555` | `10.200.200.3:5555` | ADB HP (Wireless debugging) |
 | `127.0.0.1:18088` | `10.200.200.1:8088` | Panel WireGuard |
 | `127.0.0.1:18080/status` | — | Status WG (tanpa private key) |
+| `127.0.0.1:18000` | alamat apa pun di `10.200.200.0/24` | SOCKS5 gateway (lihat bawah) |
+
+## SOCKS5 gateway (tanpa forward per port)
+
+Sejak 24 Nov 2026, `wgtcp` juga melayani proxy SOCKS5 di
+`127.0.0.1:18000` — satu pintu umum ke seluruh jaringan tunnel. Alamat
+TCP apa pun di `10.200.200.0/24` bisa dijangkau lewat proxy ini, tanpa
+menambah forward per port. Contoh yang paling penting: SSH ke Cloud D
+lewat tunnel (bukan IP publik):
+
+```bash
+ssh -o ProxyCommand="nc -X 5 -x 127.0.0.1:18000 %h %p" root@10.200.200.1
+```
+
+Atau simpan sebagai alias di `~/.ssh/config`:
+
+```
+Host cloudd-tunnel
+    HostName 10.200.200.1
+    User root
+    ProxyCommand nc -X 5 -x 127.0.0.1:18000 %h %p
+```
+
+> **Aturan: SSH ke Cloud D hanya lewat tunnel ini — jangan pakai IP
+> publik.** (Satu-satunya pengecualian adalah sesi `ssh -L` yang
+> membangun terowongan itu sendiri, karena dari luar tidak ada jalan
+> lain masuk.)
+
+Batasan proxy ini: hanya alamat IP langsung (tidak ada nama domain —
+tidak ada klien DNS di netstack, dan nama publik memang tidak lewat
+tunnel), hanya TCP CONNECT, tanpa autentikasi (hanya listen di
+localhost, sama seperti forward lainnya).
 
 ## Watchdog (cron 5 menit, di VPS Muse)
 
