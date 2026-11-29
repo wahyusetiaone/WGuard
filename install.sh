@@ -1,13 +1,14 @@
 #!/bin/bash
 # install.sh — install WGuard (WG-over-TCP client) on a Muse VPS.
+# v1.1.0: DIRECT mode — no SSH needed. wgtcp dials the Cloud D relay
+# directly over TCP (public port 48213).
 #
 # Usage:
 #   ./install.sh [--config /path/to/wg-muse.conf] [--dir /path/to/install]
 #
 # Env overrides:
-#   WG_SSH_KEY     SSH private key for Cloud D (default ~/.ssh/id_ed25519)
-#   WG_SSH_TARGET  SSH target for Cloud D (default root@217.216.146.111)
-#   WG_RELEASE_URL Prebuilt wgtcp binary URL (default: v1.0.0 release asset)
+#   WG_RELAY       TCP address of the relay (default 217.216.146.111:48213)
+#   WG_RELEASE_URL Prebuilt wgtcp binary URL (default: v1.1.0 release asset)
 #   GO_VERSION     Go version used when building from source (default 1.27.4)
 #
 # Prerequisites (must be done BEFORE running this):
@@ -15,17 +16,14 @@
 #      the WG panel (http://10.200.200.1:8088, menu Tambah Device) — the
 #      panel generates a .conf with a unique private key + IP (10.200.200.x).
 #      NEVER reuse another Muse's .conf: one private key = one peer.
-#   2. This Muse has SSH key access to Cloud D as root (its own key in
-#      /root/.ssh/authorized_keys on Cloud D).
-#   3. x86-64 Linux. The wgtcp binary is fully static; no Go needed unless
+#   2. x86-64 Linux. The wgtcp binary is fully static; no Go needed unless
 #      building from source (installer does that automatically when needed).
 set -eu
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/wg-tcp}"
-WG_SSH_KEY="${WG_SSH_KEY:-$HOME/.ssh/id_ed25519}"
-WG_SSH_TARGET="${WG_SSH_TARGET:-root@217.216.146.111}"
-WG_RELEASE_URL="${WG_RELEASE_URL:-https://github.com/wahyusetiaone/WGuard/releases/download/v1.0.0/wgtcp}"
+WG_RELAY="${WG_RELAY:-217.216.146.111:48213}"
+WG_RELEASE_URL="${WG_RELEASE_URL:-https://github.com/wahyusetiaone/WGuard/releases/download/v1.1.0/wgtcp}"
 GO_VERSION="${GO_VERSION:-1.27.4}"
 CONFIG_SRC=""
 
@@ -37,14 +35,12 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-echo "== WGuard installer =="
+echo "== WGuard installer (v1.1.0, direct) =="
 echo "install dir : $INSTALL_DIR"
-echo "ssh target  : $WG_SSH_TARGET (key $WG_SSH_KEY)"
+echo "relay       : $WG_RELAY"
 
 [ "$(uname -m)" = "x86_64" ] || { echo "ERROR: only x86_64 is supported (got $(uname -m))" >&2; exit 1; }
-command -v ssh >/dev/null || { echo "ERROR: ssh not found" >&2; exit 1; }
 command -v curl >/dev/null || { echo "ERROR: curl not found" >&2; exit 1; }
-[ -f "$WG_SSH_KEY" ] || { echo "ERROR: SSH key not found: $WG_SSH_KEY" >&2; exit 1; }
 
 mkdir -p "$INSTALL_DIR/logs"
 cp "$DIR/supervise.sh" "$INSTALL_DIR/"
@@ -117,27 +113,20 @@ build_wgtcp() {
 
 get_wgtcp || exit 1
 
-# SSH to Cloud D must work (key auth, no password).
-echo "testing SSH to Cloud D..."
-if ! ssh -i "$WG_SSH_KEY" -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new "$WG_SSH_TARGET" 'echo cloud-d-ok' 2>&1 | grep -q cloud-d-ok; then
-    echo "ERROR: cannot SSH to $WG_SSH_TARGET with $WG_SSH_KEY" >&2
-    echo "Make sure this Muse's public key is in /root/.ssh/authorized_keys on Cloud D." >&2
-    exit 1
-fi
-echo "SSH OK"
-
-# Relay on Cloud D: check the shared relay is listening (it is installed once,
-# shared by all Muses — do NOT reinstall it per Muse).
-if ! ssh -i "$WG_SSH_KEY" -o BatchMode=yes -o ConnectTimeout=15 "$WG_SSH_TARGET" 'ss -ltn | grep -q ":51822 "' 2>/dev/null; then
-    echo "WARNING: relay on Cloud D port 51822 is not listening." >&2
+# Relay on Cloud D: check the shared relay answers on its public port
+# (it is installed once, shared by all Muses — do NOT reinstall it per Muse).
+RELAY_HOST="${WG_RELAY%:*}"
+RELAY_PORT="${WG_RELAY##*:}"
+if timeout 5 bash -c "echo > /dev/tcp/$RELAY_HOST/$RELAY_PORT" 2>/dev/null; then
+    echo "relay on Cloud D OK ($WG_RELAY)"
+else
+    echo "WARNING: relay on Cloud D $WG_RELAY is not reachable." >&2
     echo "Install it once on Cloud D (see README.md, section 'Relay Cloud D')." >&2
     echo "Continuing anyway — the tunnel will come up once the relay is running." >&2
-else
-    echo "relay on Cloud D OK"
 fi
 
-# Start (or restart) the tunnel + client via the supervisor.
-export WG_SSH_KEY WG_SSH_TARGET
+# Start (or restart) the client via the supervisor.
+export WG_RELAY
 "$INSTALL_DIR/supervise.sh"
 sleep 2
 
@@ -165,7 +154,6 @@ if [ -n "$ok" ]; then
 else
     echo "WARNING: no handshake yet after 30s. Check logs:" >&2
     echo "  $INSTALL_DIR/logs/wgtcp.log" >&2
-    echo "  $INSTALL_DIR/logs/ssh-tunnel.log" >&2
     echo "  Cloud D: journalctl -u wg-tcp-relay.service" >&2
     exit 1
 fi

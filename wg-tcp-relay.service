@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 /usr/local/bin/wg-relay.py stream2udp --stream tcp-listen:127.0.0.1:51822 --udp udp:127.0.0.1:51821
+ExecStart=/usr/bin/python3 /usr/local/bin/wg-relay.py stream2udp --stream tcp-listen:0.0.0.0:48213 --udp udp:127.0.0.1:51821
 Restart=always
 RestartSec=2
 StandardOutput=journal

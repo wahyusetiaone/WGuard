@@ -442,7 +442,7 @@ func handleSOCKS5(client net.Conn, tnet *netstack.Net) {
 
 func main() {
 	configPath := flag.String("config", "", "WireGuard .conf file (default ~/workspace/wg-muse-a.conf)")
-	relayAddr := flag.String("relay", "127.0.0.1:51822", "TCP address of the WG packet relay")
+	relayAddr := flag.String("relay", "217.216.146.111:48213", "TCP address of the WG packet relay (direct public port; use 127.0.0.1:51822 for the old SSH-tunnelled mode)")
 	flag.Parse()
 	if *configPath == "" {
 		home, _ := os.UserHomeDir()

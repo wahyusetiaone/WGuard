@@ -7,6 +7,12 @@ perangkat TUN.
 Dibangun dan diuji di VPS Muse pertama (Cloud A): peer `10.200.200.4`,
 handshake jalan, panel WireGuard kebuka lewat terowongan, ADB ke HP tembus.
 
+> **v1.1.0 (29 Nov 2026): mode DIRECT — tanpa SSH.** `wgtcp` dial langsung
+> ke relay Cloud D di port publik `48213` (TCP). Versi lama (v1.0.0) nebeng
+> di dalam sesi SSH (`ssh -L` ke `127.0.0.1:51822`); cara itu sudah tidak
+> dipakai lagi. Semua trafik tetap WireGuard terenkripsi, dan hanya peer
+> dengan private key yang bisa handshake.
+
 > **Satu Muse = satu peer.** Tiap Muse butuh `.conf` sendiri (private key +
 > IP unik) dari panel WireGuard. Jangan pernah pakai ulang `.conf` Muse lain.
 
@@ -18,7 +24,9 @@ VPS Muse (container) tidak bisa jadi peer WireGuard biasa:
   (`Operation not permitted`), bahkan ke localhost, bahkan di dalam user
   namespace.
 - Perangkat TUN tidak bisa dibuat di namespace utama.
-- Satu-satunya jalan keluar yang bebas: **TCP** (lewat SSH).
+- Satu-satunya jalan keluar yang bebas: **TCP** — langsung ke relay
+  Cloud D di port publik `48213` (dulu sempat lewat SSH, sudah ditinggalkan
+  di v1.1.0 karena SSH-nya sering putus dan tunnel ikut mati).
 
 WGuard menjalankan WireGuard sepenuhnya di userspace, di atas TCP:
 
@@ -26,10 +34,10 @@ WGuard menjalankan WireGuard sepenuhnya di userspace, di atas TCP:
 Muse VPS                          Cloud D (217.216.146.111)
 ┌──────────────────────┐          ┌───────────────────────────────────┐
 │ wgtcp (Go, statis)   │          │ wg-tcp-relay.py (systemd)         │
-│  - wireguard-go      │  TCP     │  TCP 127.0.0.1:51822              │
+│  - wireguard-go      │  TCP     │  TCP 0.0.0.0:48213 (publik)       │
 │  - Bind TCP khusus   │◄────────►│    ↕ framing 4-byte length        │
-│  - netstack (TUN     │  via SSH │  UDP 127.0.0.1:51821 → wg0        │
-│    userspace)        │  -L fwd  │    (server WireGuard asli)        │
+│  - netstack (TUN     │ langsung │  UDP 127.0.0.1:51821 → wg0        │
+│    userspace)        │          │    (server WireGuard asli)        │
 │  - forward lokal:    │          │                                   │
 │    15555 → HP :5555  │          │ wg0 peers:                        │
 │    18088 → panel     │          │  .2 MikroTik  .3 HP  .4 Muse-A…  │
@@ -41,9 +49,9 @@ Muse VPS                          Cloud D (217.216.146.111)
 
 | File | Keterangan |
 |---|---|
-| `install.sh` | Installer: ambil binary (release / build dari source), pasang, tes SSH, nyalakan tunnel + klien, tunggu handshake. |
+| `install.sh` | Installer: ambil binary (release / build dari source), pasang, tes relay, nyalakan klien, tunggu handshake. Tanpa SSH. |
 | `src/` | Source Go `wgtcp` (`main.go`, `go.mod`, `go.sum`) — untuk build dari source / audit. |
-| `supervise.sh` | Watchdog lokal: nyalakan ulang tunnel/wgtcp bila mati. Dipakai cron 5 menit. |
+| `supervise.sh` | Watchdog lokal: nyalakan ulang wgtcp bila mati. Dipakai cron 5 menit. |
 | `wg-relay.py` | Relay TCP→UDP untuk Cloud D (**sudah terpasang sekali di Cloud D, dipakai bersama**). |
 | `wg-tcp-relay.service` | Unit systemd relay Cloud D (**sudah terpasang sekali**). |
 | `wg-muse.conf.example` | Template config — JANGAN dipakai apa adanya. |
@@ -59,10 +67,9 @@ mengunduhnya dulu; bila gagal, ia build dari source secara otomatis.
    Panel memberi `.conf` berisi private key + IP unik (mis. `10.200.200.5/32`).
    **Satu Muse = satu peer.** Dua klien dengan private key yang sama akan
    saling rebut sesi.
-2. **Akses SSH key ke Cloud D sebagai root.** Public key Muse ini harus ada
-   di `/root/.ssh/authorized_keys` Cloud D.
-3. **Linux x86-64.** Tidak butuh root di VPS Muse (jalan sebagai user biasa);
-   Go hanya dibutuhkan bila build dari source.
+2. **Linux x86-64.** Tidak butuh root di VPS Muse (jalan sebagai user biasa);
+   Go hanya dibutuhkan bila build dari source. SSH ke Cloud D TIDAK
+   dibutuhkan lagi untuk terowongan (v1.1.0 direct).
 
 ## Cara pakai (tutorial)
 
@@ -77,8 +84,8 @@ cd WGuard
 ```
 
 Installer memasang ke `~/wg-tcp/` (binary, `supervise.sh`, `wg-muse.conf`
-chmod 600, folder `logs/`), mengetes SSH ke Cloud D, menyalakan terowongan
-SSH + wgtcp, lalu menunggu handshake (maks ~30 detik). Sukses bila status
+chmod 600, folder `logs/`), mengetes relay Cloud D di `217.216.146.111:48213`,
+menyalakan wgtcp, lalu menunggu handshake (maks ~30 detik). Sukses bila status
 menunjukkan `last_handshake_time_sec` bukan 0.
 
 Tanpa `--config`, installer memakai `wg-muse.conf` di folder repo bila ada.
@@ -128,9 +135,8 @@ Host cloudd-tunnel
 ```
 
 > **Aturan: SSH ke Cloud D hanya lewat tunnel ini — jangan pakai IP
-> publik.** (Satu-satunya pengecualian adalah sesi `ssh -L` yang
-> membangun terowongan itu sendiri, karena dari luar tidak ada jalan
-> lain masuk.)
+> publik.** (Sejak v1.1.0 terowongan tidak lagi memakai SSH, jadi tidak
+> ada lagi pengecualian: semua SSH admin lewat SOCKS ini.)
 
 Batasan proxy ini: hanya alamat IP langsung (tidak ada nama domain —
 tidak ada klien DNS di netstack, dan nama publik memang tidak lewat
@@ -165,7 +171,21 @@ cp wg-tcp-relay.service /etc/systemd/system/wg-tcp-relay.service
 systemctl daemon-reload
 systemctl enable --now wg-tcp-relay.service
 systemctl status wg-tcp-relay.service
-ss -ltn | grep 51822   # harus LISTEN 127.0.0.1:51822
+ss -ltn | grep 48213   # harus LISTEN 0.0.0.0:48213
+```
+
+Sejak v1.1.0 relay mendengarkan di port publik `48213` (bukan
+`127.0.0.1:51822` lagi). Port itu dijaga dua lapis: handshake WireGuard
+hanya berhasil untuk peer yang punya private key, dan firewall membatasi
+koneksi baru per IP (hashlimit ~10/menit, burst 20) supaya tidak gampang
+di-DoS:
+
+```bash
+# di Cloud D sebagai root (sekali saja; simpan agar tahan reboot):
+iptables -A INPUT -p tcp --dport 48213 -m conntrack --ctstate NEW \
+  -m hashlimit --hashlimit-name wguard-relay --hashlimit-mode srcip \
+  --hashlimit-above 10/min --hashlimit-burst 20 -j DROP
+iptables-save > /etc/iptables/rules.v4   # bila iptables-persistent terpasang
 ```
 
 Cek log relay: `journalctl -u wg-tcp-relay.service -f`
@@ -174,13 +194,13 @@ Cek log relay: `journalctl -u wg-tcp-relay.service -f`
 
 | Gejala | Kemungkinan penyebab |
 |---|---|
-| `tcpBind: not connected` berulang | Terowongan SSH mati — cek `ss -ltn \| grep 51822`; jalankan `supervise.sh`. |
+| `tcpBind: not connected` berulang | Koneksi TCP ke relay putus — cek `curl -s http://127.0.0.1:18080/status` dan log wgtcp; jalankan `supervise.sh`. |
 | Handshake tidak selesai, `tx_bytes=0` | Relay Cloud D mati — cek `systemctl status wg-tcp-relay.service` di Cloud D. |
 | `Failed to send handshake initiation` di awal lalu sembuh | Normal: peer sempat kirim sebelum TCP tersambung; retry ke-2 berhasil. |
 | `adb connect` → `connection refused` | Jalur sampai, tapi Wireless debugging di HP belum nyala. |
 | `adb connect` → timeout | Tunnel/peer belum handshake — cek `/status` dan log wgtcp. |
 | Dua Muse pakai `.conf` yang sama | Jangan. Buat peer baru di panel untuk Muse kedua. |
-| `install.sh` gagal SSH | Public key Muse ini belum ada di `/root/.ssh/authorized_keys` Cloud D. |
+| `install.sh` bilang relay tidak terjangkau | Relay Cloud D mati atau port 48213 terblokir — cek `systemctl status wg-tcp-relay.service` di Cloud D dan `ss -ltn \| grep 48213`. |
 | `install.sh` gagal unduh binary + gagal build | Cek akses internet ke github.com / go.dev dari VPS. |
 
 ## Keamanan
@@ -188,8 +208,10 @@ Cek log relay: `journalctl -u wg-tcp-relay.service -f`
 - Private key tiap peer **hanya ada di `.conf` Muse itu** (`wg-muse.conf`,
   chmod 600). Jangan taruh di repo, jangan kirim lewat chat umum.
 - Public key server (`3oC/jW09…`) boleh disebar — itu kunci publik.
-- Relay di Cloud D hanya listen di `127.0.0.1:51822` (bukan publik);
-  yang bisa nyambung hanya lewat SSH tunnel.
+- Relay di Cloud D listen di `0.0.0.0:48213` (publik, v1.1.0). Yang bisa
+  *masuk* tetap hanya peer WireGuard dengan private key — orang luar bisa
+  mengetok portnya, tapi handshake gagal dan koneksi baru dibatasi
+  hashlimit di firewall (lihat bagian Relay Cloud D).
 - Repo ini **tidak berisi kredensial apa pun** — config contoh hanya
   placeholder.
 
