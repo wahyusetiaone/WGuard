@@ -142,6 +142,10 @@ chmod +x "$BASE/muse-mqtt-client.py" "$BASE/hook-check-inbox.py"
 echo "== [$MUSE_ID] install paho-mqtt =="
 python3 -c "import paho.mqtt.client" 2>/dev/null || pip3 install --break-system-packages paho-mqtt 2>/dev/null || pip3 install paho-mqtt
 python3 -c "import paho.mqtt.client; print('paho ok')"
+# PySocks WAJIB: client konek ke broker tunnel via SOCKS5 wgtcp
+# (127.0.0.1:18000) — direct ke 10.200.200.x diblokir sandbox (EPERM).
+python3 -c "import socks" 2>/dev/null || pip3 install --break-system-packages PySocks 2>/dev/null || pip3 install PySocks
+python3 -c "import socks; print('pysocks ok')"
 
 # ---------- 4. Kredensial ----------
 NO_CRED=0

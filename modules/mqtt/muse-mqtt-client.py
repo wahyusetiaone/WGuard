@@ -143,6 +143,24 @@ def main():
     client.on_disconnect = on_disconnect
     client.on_message = on_message
     client.reconnect_delay_set(min_delay=1, max_delay=30)
+    # VM Muse tidak boleh konek langsung ke IP privat tunnel (sandbox:
+    # connect() ke 10.200.200.x = [Errno 1] Operation not permitted).
+    # Jalur yang diizinkan: SOCKS5 gateway wgtcp di 127.0.0.1:18000.
+    # Jadi kalau broker ada di subnet tunnel, pakai proxy SOCKS5 itu.
+    # Matikan dengan WGUARD_MQTT_SOCKS=0 (mis. broker di localhost).
+    socks_host = os.environ.get("WGUARD_MQTT_SOCKS_HOST", "127.0.0.1")
+    socks_port = int(os.environ.get("WGUARD_MQTT_SOCKS_PORT", "18000"))
+    use_socks = os.environ.get("WGUARD_MQTT_SOCKS", "auto")
+    if use_socks == "auto":
+        use_socks = "1" if MQTT_HOST.startswith("10.200.200.") else "0"
+    if use_socks == "1":
+        try:
+            import socks
+            client.proxy_set(proxy_type=socks.PROXY_TYPE_SOCKS5,
+                             proxy_addr=socks_host, proxy_port=socks_port)
+            log.info("via SOCKS5 %s:%s (tunnel WGuard)", socks_host, socks_port)
+        except ImportError:
+            log.warning("PySocks tidak ada — coba direct (kemungkinan EPERM ke tunnel)")
     threading.Thread(target=heartbeat, args=(client,), daemon=True).start()
     while True:
         try:

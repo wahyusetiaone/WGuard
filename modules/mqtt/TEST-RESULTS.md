@@ -28,3 +28,12 @@ HANYA untuk tes lokal). Crontab asli TIDAK disentuh
   diuji di sini — crontab sistem ikut hilang bersama VM; pemulihannya
   adalah jalankan ulang install.sh modul ini sekali (kredensial di
   ~/workspace persisten, tidak minta password lagi). Lihat README modul.
+
+## Perbaikan SOCKS (1 Des 2026, Muse A live)
+- Temuan: client konek direct ke 10.200.200.1:1883 ditolak sandbox
+  `[Errno 1] Operation not permitted`. VM Muse hanya boleh ke tunnel
+  lewat SOCKS5 gateway wgtcp (127.0.0.1:18000).
+- Perbaikan: client pakai `proxy_set` PySocks bila broker di 10.200.200.0/24
+  (auto, bisa dimatikan `WGUARD_MQTT_SOCKS=0`); install.sh ikut install PySocks.
+- Teruji di Muse A (muse-a, 10.200.200.4): konek via SOCKS, pesan tes dari
+  Cloud D sampai inbox 0,6 ms, status retained `online`.
