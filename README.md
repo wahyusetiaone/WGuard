@@ -8,6 +8,18 @@ Dibangun dan diuji di VPS Muse pertama (Cloud A): peer `10.200.200.4`,
 handshake jalan, panel WireGuard kebuka lewat terowongan, ADB ke HP tembus,
 SSH masuk lewat terowongan tembus (v1.2.0).
 
+> **v1.2.1 (1 Des 2026): sshd otomatis + kunci SSH auto-insert.**
+> `install.sh` dan `supervise.sh` kini memastikan sshd ada dan jalan:
+> install `openssh-server` bila paket hilang (VM baru), perbaiki
+> `sshd_config` (key-only, `AuthorizedKeysFile` dua path), start sshd
+> bila mati — dan masukkan kunci publik SSH otomatis dari
+> `github.com/<user>.keys` (default `wahyusetiaone`, bisa di-override
+> lewat env `WGUARD_GITHUB_USER`) ke `/root/.ssh/authorized_keys` dan
+> `~/.ssh/authorized_keys`, dengan salinan persisten di
+> `~/workspace/ssh-keys/github-<user>.pub` supaya selamat dari ganti VM.
+> Binary `wgtcp` tidak berubah dari v1.2.0 (`main.go` sama), jadi asset
+> rilis v1.2.1 adalah binary yang sama.
+
 > **v1.2.0 (1 Des 2026): reverse forward + flag configurable.** `wgtcp` kini
 > bisa menerima koneksi MASUK dari tunnel: listen di dalam netstack pada IP
 > tunnel sendiri, lalu forward ke service localhost di VM. Bawaan:
@@ -61,9 +73,9 @@ Muse VPS                          Cloud D (217.216.146.111)
 
 | File | Keterangan |
 |---|---|
-| `install.sh` | Installer: ambil binary (release / build dari source), pasang, tes relay, nyalakan klien, tunggu handshake. Tanpa SSH. |
+| `install.sh` | Installer: ambil binary (release / build dari source), pasang, tes relay, nyalakan klien, tunggu handshake. Sekaligus install sshd + kunci SSH (v1.2.1). |
 | `src/` | Source Go `wgtcp` (`main.go`, `go.mod`, `go.sum`) — untuk build dari source / audit. |
-| `supervise.sh` | Watchdog lokal: nyalakan ulang wgtcp bila mati. Dipakai cron 5 menit. |
+| `supervise.sh` | Watchdog lokal: nyalakan ulang wgtcp bila mati; juga jaga sshd + kunci SSH tetap ada (v1.2.1). Dipakai cron 5 menit. |
 | `wg-relay.py` | Relay TCP→UDP untuk Cloud D (**sudah terpasang sekali di Cloud D, dipakai bersama**). |
 | `wg-tcp-relay.service` | Unit systemd relay Cloud D (**sudah terpasang sekali**). |
 | `wg-muse.conf.example` | Template config — JANGAN dipakai apa adanya. |
@@ -79,9 +91,12 @@ mengunduhnya dulu; bila gagal, ia build dari source secara otomatis.
    Panel memberi `.conf` berisi private key + IP unik (mis. `10.200.200.5/32`).
    **Satu Muse = satu peer.** Dua klien dengan private key yang sama akan
    saling rebut sesi.
-2. **Linux x86-64.** Tidak butuh root di VPS Muse (jalan sebagai user biasa);
-   Go hanya dibutuhkan bila build dari source. SSH ke Cloud D TIDAK
-   dibutuhkan lagi untuk terowongan (v1.1.0 direct).
+2. **Linux x86-64.** `wgtcp` sendiri jalan sebagai user biasa; Go hanya
+   dibutuhkan bila build dari source. SSH ke Cloud D TIDAK dibutuhkan
+   lagi untuk terowongan (v1.1.0 direct). Root (atau sudo) dibutuhkan
+   untuk langkah sshd di v1.2.1 (install `openssh-server` + config
+   `sshd_config` + tulis `/root/.ssh/authorized_keys`); tanpa root,
+   langkah itu dilewati dengan warning dan tunnel tetap terpasang.
 
 ## Cara pakai (tutorial)
 
@@ -214,11 +229,54 @@ Catatan: reverse forward listen pada IP tunnel **milik peer ini sendiri**
 mana pun — tiap peer otomatis dapat IP-nya sendiri. Jangan pakai IP peer
 lain di `-reverse`: paketnya tidak akan pernah sampai ke VM ini.
 
+## SSHD otomatis (v1.2.1)
+
+Reverse forward `:22` (v1.2.0) tidak ada gunanya bila VM tidak punya sshd:
+VM Muse yang baru diganti tidak membawa `openssh-server`, dan `supervise.sh`
+lama tidak pernah mengecek sshd. v1.2.1 menutup bolong itu.
+
+**Yang dilakukan `install.sh` (sekali, saat install) dan `supervise.sh`
+(tiap 5 menit, lewat cron watchdog):**
+
+1. **Install `openssh-server` bila belum ada** — dicek dari binary `sshd`;
+   bila hilang, `apt-get install -y openssh-server` lalu
+   `systemctl enable --now ssh` (fallback `service ssh start`).
+2. **Perbaiki `sshd_config`** — pastikan berisi `PubkeyAuthentication yes`,
+   `PasswordAuthentication no`, dan
+   `AuthorizedKeysFile /root/.ssh/authorized_keys /home/hatch/.ssh/authorized_keys`
+   (path kedua mengikuti `$HOME` saat install). Bila berubah, dicek dulu
+   dengan `sshd -t` baru di-reload; bila `sshd -t` gagal, config dibiarkan
+   apa adanya.
+3. **Start sshd bila mati** — `systemctl is-active ssh`, bila bukan active
+   maka `systemctl start ssh`.
+4. **Masukkan kunci SSH publik otomatis** — dari endpoint publik
+   `https://github.com/<user>.keys` (tanpa token, tanpa login), default
+   user `wahyusetiaone`, override lewat env `WGUARD_GITHUB_USER`:
+   `WGUARD_GITHUB_USER=wahyusetiaone ./install.sh` (atau export sebelum
+   cron `supervise.sh` jalan). Kunci dipasang idempotent (tidak duplikat)
+   ke `/root/.ssh/authorized_keys` DAN `$HOME/.ssh/authorized_keys`
+   (dir 700, file 600), dan salinannya disimpan persisten di
+   `~/workspace/ssh-keys/github-<user>.pub` supaya selamat dari ganti VM.
+   Bila fetch gagal (offline), dipakai salinan persisten bila ada; bila
+   tidak ada keduanya, hanya warning — install tetap lanjut.
+
+Semua langkah sshd bersifat best-effort: gagal di satu langkah tidak
+menggagalkan install maupun supervisi `wgtcp`, hanya dicatat (install:
+warning ke stderr; supervise: baris log di `logs/supervise.log`).
+
+Catatan: kunci yang dimasukkan adalah kunci **publik** — aman dibagikan,
+dan sumbernya (`github.com/<user>.keys`) memang halaman publik GitHub.
+Yang masuk ke VM hanyalah kunci publik; private key tidak pernah keluar
+dari laptop pemiliknya.
+
 ## Watchdog (cron 5 menit, di VPS Muse)
 
 Supervise script sudah ikut terpasang (`~/wg-tcp/supervise.sh`). Supaya
 tunnel hidup lagi sesudah VM diganti / proses mati, pasang cron interval
-5 menit di Muse:
+5 menit di Muse. Sejak v1.2.1 `supervise.sh` tidak hanya menjaga `wgtcp`,
+tapi juga sshd (install bila hilang, perbaiki config, start bila mati)
+dan kunci SSH (lihat bagian "SSHD otomatis" di atas) — jadi satu cron
+ini cukup untuk keduanya.
 
 - **id:** `wg-tunnel-watchdog`
 - **jadwal:** interval, tiap `5m`
@@ -253,11 +311,15 @@ hidup lagi sendiri sesudah replace:
   tiap koneksi masuk baru dial ke `127.0.0.1:22` secara terpisah. Kalau
   sshd telat naik, koneksi saat itu gagal tapi koneksi berikutnya tetap
   bisa masuk tanpa restart `wgtcp`.
-- sshd host dipulihkan cron `reverse-tunnel-5222-watchdog` (tiap 5
-  menit): install ulang `openssh-server` bila paket hilang, start sshd,
-  salin `/root/.ssh/authorized_keys` dari salinan persisten di
-  `/home/hatch/.ssh/authorized_keys`, dan pastikan `sshd_config` berisi
-  `PasswordAuthentication no` + `AuthorizedKeysFile` kedua path.
+- sshd host dipulihkan `supervise.sh` (tiap 5 menit, lewat cron
+  `wg-tunnel-watchdog`): install ulang `openssh-server` bila paket hilang,
+  start sshd bila mati, perbaiki `sshd_config` (`PasswordAuthentication no`
+  + `AuthorizedKeysFile` kedua path), dan pastikan kunci publik dari
+  `github.com/<user>.keys` ada di kedua `authorized_keys` (salinan
+  persisten di `~/workspace/ssh-keys/github-<user>.pub`). Dulu tugas ini
+  dipegang cron terpisah `reverse-tunnel-5222-watchdog` di Muse A; sejak
+  v1.2.1 logikanya sudah masuk repo, cron lama itu tidak lagi dibutuhkan
+  untuk sshd (tapi tetap jalan untuk terowongan 5222-nya).
 
 **Manual / yang perlu diketahui:**
 
