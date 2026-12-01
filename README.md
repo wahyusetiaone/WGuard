@@ -84,6 +84,15 @@ Binary `wgtcp` yang sudah jadi (statis, x86-64) ada di
 [Releases](https://github.com/wahyusetiaone/WGuard/releases) — installer
 mengunduhnya dulu; bila gagal, ia build dari source secara otomatis.
 
+## Modules
+
+Modul opsional di `modules/` — TIDAK terpasang oleh `install.sh` utama.
+Pasang hanya kalau diminta, satu modul satu installer sendiri.
+
+| Modul | Keterangan |
+|---|---|
+| `modules/mqtt/` | **WGuard-MQTT** — client MQTT di tiap VM Muse, supaya panel pusat di Cloud D (`10.200.200.1:8090`) bisa kirim tugas/chat ke tiap Muse tanpa buka Muse satu-satu. Identitas dibaca dari `wg-muse.conf` VM itu sendiri (single source of truth); password MQTT diminta Muse saat install, tidak ditempel di prompt. Client terdaftar di supervise pola WGuard (cron 5 menit + hidup lagi sendiri setelah VM diganti). Lihat `modules/mqtt/README.md`. |
+
 ## Prasyarat (sebelum install)
 
 1. **Peer WireGuard sendiri di Cloud D.** Buat di panel WireGuard

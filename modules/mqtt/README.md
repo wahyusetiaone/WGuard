@@ -1,0 +1,120 @@
+# WGuard-MQTT — modul client (opsional)
+
+Client MQTT ringan di tiap VM Muse, supaya Wahyu bisa kirim tugas/chat ke
+tiap Muse dari satu panel pusat, tanpa buka Muse satu-satu.
+
+**Bukan** modul wajib: `install.sh` utama WGuard TIDAK memasang modul ini.
+Pasang hanya kalau Wahyu yang minta.
+
+## Yang sudah live (bukan bagian modul ini)
+
+- Broker Mosquitto di Cloud D: `10.200.200.1:1883` (tunnel-only).
+- Panel pusat: `http://10.200.200.1:8090` (tunnel-only, login).
+- Modul ini HANYA sisi client di VM Muse.
+
+## Cara install
+
+Di VM Muse itu sendiri, sebagai root:
+
+```bash
+git clone https://github.com/wahyusetiaone/WGuard.git
+cd WGuard
+bash modules/mqtt/install.sh
+```
+
+Install bersifat idempotent — aman dijalankan ulang (mis. setelah VM
+diganti): identitas dibaca lagi dari `wg-muse.conf`, file ditimpa dengan
+versi repo, kredensial yang sudah ada dipakai lagi.
+
+## Identitas — single source of truth
+
+`install.sh` membaca `Address` dari `wg-muse.conf` VM itu sendiri (file
+yang sama yang dipakai tunnel WGuard), lalu memetakannya ke id lewat
+`muse-ids.conf`:
+
+| IP tunnel | id |
+|---|---|
+| 10.200.200.4 | muse-a |
+| 10.200.200.5 | muse-b |
+| 10.200.200.30 | muse-c |
+| 10.200.200.31 | muse-d |
+| 10.200.200.32 | muse-e |
+
+Tidak ada `MUSE_ID` manual di prompt. IP yang tidak ada di tabel =
+install GAGAL dengan pesan jelas, tidak install setengah jalan.
+Muse baru: tambah satu baris ke `muse-ids.conf` di repo.
+Darurat saja: `MUSE_ID=<id>` di environment meng-override pemetaan.
+
+## Password — Muse yang bertanya
+
+- Kalau `~/workspace/wguard-mqtt/mqtt-cred.json` sudah ada, dipakai.
+- Kalau `MQTT_PASS` di-set di environment saat install di chat Muse itu
+  sendiri, disimpan sekali ke `mqtt-cred.json` (600) lalu unset.
+- Kalau tidak ada keduanya, install kode tetap selesai (exit 0) tapi
+  client TIDAK dinyalakan — Muse-nya yang minta password ke Wahyu di
+  chat itu, lalu install ulang sekali dengan password tersebut.
+- Password TIDAK PERNAH ditempel di prompt terusan antar Muse.
+
+Keputusan final Wahyu (1 Des 2026): alur di atas yang dipakai, jangan
+diubah. Dua alternatif yang sudah ditolak: (1) menaruh password di
+GitHub seperti SSH public key — tidak bisa, password itu simetris
+(siapa pun yang baca bisa pakai), bukan public key, dan repo WGuard
+publik; (2) auto-ambil password via tunnel — tidak dipilih.
+
+## Keep-alive (wg-mqtt terdaftar di supervise)
+
+Client didaftarkan ke supervise pola WGuard, bukan sekadar jalan sekali
+saat install:
+
+- `~/workspace/wguard-mqtt/supervise.sh` — penjaga client, dipanggil
+  tiap 5 menit via cron, saat install, dan setelah VM diganti.
+  Urutan ceknya: (1) tunnel `wgtcp` up dulu — kalau tunnel mati, jangan
+  start MQTT, tunggu tunnel up; (2) file kredensial ada; (3) proses
+  `muse-mqtt-client.py` untuk direktori ini masih hidup atau tidak —
+  kalau mati, nyalakan ulang. Reconnect ke broker ditangani client
+  sendiri (heartbeat status tiap 25 dtk + backoff auto-reconnect
+  paho 1..30 dtk). Semua aksi supervise dicatat di `supervise.log`.
+- Cron: `*/5 * * * * ~/workspace/wguard-mqtt/supervise.sh` dan
+  `* * * * * python3 ~/workspace/wguard-mqtt/hook-check-inbox.py`.
+
+Setelah VM diganti/direcycle: yang persisten di `~/workspace` adalah
+kode client, `mqtt-cred.json`, dan `supervise.sh` — crontab sistem ikut
+hilang bersama VM. Pulihkan sekali dengan menjalankan ulang
+`bash modules/mqtt/install.sh` (kredensial sudah ada, tidak minta
+password lagi) atau langsung
+`bash ~/workspace/wguard-mqtt/supervise.sh`; cron 5 menit ikut
+terpasang lagi oleh `install.sh`.
+
+## Cara kerja
+
+- Client subscribe `wguard-mqtt/<id>/in` (QoS 1) + `wguard-mqtt/broadcast/in`.
+- Pesan masuk -> tulis atomik ke `~/workspace/wguard-mqtt/inbox/<msg-id>.json`,
+  ack ke `wguard-mqtt/<id>/out`.
+- Last-will: `wguard-mqtt/<id>/status` = `offline` (retained); saat
+  connect publish `online` (retained). Panel membaca ini sebagai status.
+- `hook-check-inbox.py` (cron tiap menit) cek inbox; ada surat baru ->
+  tulis file `TRIGGER` dan print `wake`; kosong -> `silent`.
+  Hook ini polling ringan, bukan live stream: pesan panel -> inbox
+  <1 dtk via MQTT, inbox -> Muse bangun sampai ~1 menit (interval
+  cron hook) + waktu kerja Muse sendiri.
+
+## Verifikasi
+
+```bash
+pgrep -af ~/workspace/wguard-mqtt/muse-mqtt-client.py   # harus ada 1 proses
+tail ~/workspace/wguard-mqtt/client.log                  # "connected to 10.200.200.1:1883 as muse-x"
+tail ~/workspace/wguard-mqtt/supervise.log               # aksi keep-alive
+```
+
+Lalu kirim pesan tes dari panel ke Muse ini, cek `ls ~/workspace/wguard-mqtt/inbox/`.
+
+## Isi folder
+
+| File | Keterangan |
+|---|---|
+| `muse-mqtt-client.py` | Daemon client MQTT (QoS 1, last-will, heartbeat 25 dtk, inbox atomik, auto-reconnect). |
+| `hook-check-inbox.py` | Hook ringan: `wake` hanya bila ada surat baru, `silent` bila kosong. |
+| `install.sh` | Installer modul + pendaftar supervise/keep-alive (identitas dari `wg-muse.conf`). |
+| `muse-ids.conf` | Tabel IP tunnel -> id Muse. |
+| `README.md` | File ini. |
+| `TEST-RESULTS.md` | Hasil uji lokal (angka asli). |

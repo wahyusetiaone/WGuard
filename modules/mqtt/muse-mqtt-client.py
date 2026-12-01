@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""WGuard-MQTT — client daemon di tiap VM Muse (A/B/C/D/E).
+
+Tugasnya cuma satu dan ringan: pegang koneksi MQTT ke broker Cloud D,
+terima pesan panel <1 detik, tulis ke inbox lokal, kirim ack.
+Daemon ini BUKAN Muse-nya — Muse dibangunkan terpisah oleh
+hook-check-inbox.py (cek inbox tiap ~15 dtk, bangun hanya bila ada surat).
+
+Jalankan:
+  MUSE_ID=muse-a MQTT_HOST=10.200.200.1 MQTT_USER=wguard-mqtt \\
+    MQTT_PASS=<pass> python3 muse-mqtt-client.py
+Jangan hardcode password di file — lewat env / file cred (600) saja.
+
+Perilaku:
+- Connect ke broker via tunnel WGuard (TCP). Outbound dari VM, jadi
+  TIDAK butuh inbound forward / forwardReverse baru.
+- subscribe wguard-mqtt/<id>/in (QoS 1) + wguard-mqtt/broadcast/in.
+- Last-will: wguard-mqtt/<id>/status = "offline" (retained); saat
+  connect publish "online" (retained). Panel membaca ini sebagai status.
+- Heartbeat: publish status "online" tiap 25 dtk (sama ritme keepalive WG).
+- Pesan masuk -> tulis ATOMIK ke INBOX_DIR/<msg-id>.json (write .tmp +
+  os.replace), log ke client.log, publish ack JSON ke .../out.
+- Auto-reconnect dengan backoff (paho reconnect_delay_set 1..30 dtk);
+  loop_forever + loop luar bila connect awal gagal.
+- Survive VM recycle: file ini + config tinggal di ~/workspace
+  (persisten), dijalankan ulang oleh supervise.sh (lihat install.sh modul ini).
+"""
+import json
+import logging
+import os
+import sys
+import time
+import uuid
+
+import paho.mqtt.client as mqtt
+
+MUSE_ID = os.environ.get("MUSE_ID", "")
+MQTT_HOST = os.environ.get("WGUARD_MQTT_HOST", "10.200.200.1")
+MQTT_PORT = int(os.environ.get("WGUARD_MQTT_PORT", "1883"))
+MQTT_USER = os.environ.get("WGUARD_MQTT_USER", "wguard-mqtt")
+MQTT_PASS = os.environ.get("WGUARD_MQTT_PASS", "")
+CRED_FILE = os.environ.get("WGUARD_MQTT_CRED_FILE", "")
+BASE_DIR = os.environ.get("WGUARD_MQTT_DIR", os.path.expanduser("~/workspace/wguard-mqtt"))
+INBOX_DIR = os.path.join(BASE_DIR, "inbox")
+LOG_FILE = os.path.join(BASE_DIR, "client.log")
+TOPIC_PREFIX = "wguard-mqtt"
+
+if not MUSE_ID:
+    print("MUSE_ID wajib diisi (muse-a/b/c/d/e). Contoh: MUSE_ID=muse-b python3 muse-mqtt-client.py",
+          file=sys.stderr)
+    sys.exit(2)
+
+if CRED_FILE:
+    try:
+        with open(CRED_FILE) as f:
+            cred = json.load(f)
+            MQTT_USER = cred.get("user", MQTT_USER)
+            MQTT_PASS = cred.get("password", MQTT_PASS)
+    except (FileNotFoundError, ValueError) as e:
+        print(f"cred file {CRED_FILE} tidak bisa dibaca: {e}", file=sys.stderr)
+
+os.makedirs(INBOX_DIR, exist_ok=True)
+os.makedirs(BASE_DIR, exist_ok=True)
+logging.basicConfig(filename=LOG_FILE, level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("muse-mqtt-client")
+console = logging.StreamHandler(sys.stdout)
+console.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+log.addHandler(console)
+
+
+def inbox_write(data):
+    """Tulis atomik: <msg-id>.json.tmp -> <msg-id>.json (rename)."""
+    msg_id = data.get("msg_id") or ("msg-" + uuid.uuid4().hex[:12])
+    data["msg_id"] = msg_id
+    data["received_at"] = time.time()
+    data["muse_id"] = MUSE_ID
+    tmp = os.path.join(INBOX_DIR, msg_id + ".json.tmp")
+    final = os.path.join(INBOX_DIR, msg_id + ".json")
+    if os.path.exists(final):
+        return final, False  # sudah pernah diterima (QoS 1 duplikat) — jangan proses 2x
+    with open(tmp, "w") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, final)
+    return final, True
+
+
+def on_connect(client, userdata, flags, rc, properties=None):
+    if rc == 0:
+        log.info("connected to %s:%s as %s", MQTT_HOST, MQTT_PORT, MUSE_ID)
+        client.subscribe(f"{TOPIC_PREFIX}/{MUSE_ID}/in", qos=1)
+        client.subscribe(f"{TOPIC_PREFIX}/broadcast/in", qos=1)
+        client.publish(f"{TOPIC_PREFIX}/{MUSE_ID}/status", "online", qos=1, retain=True)
+    else:
+        log.warning("connect gagal rc=%s", rc)
+
+
+def on_disconnect(client, userdata, flags, rc, properties=None):
+    log.warning("disconnected rc=%s — reconnect otomatis (backoff paho)", rc)
+
+
+def on_message(client, userdata, msg):
+    t0 = time.time()
+    try:
+        payload = msg.payload.decode("utf-8", "replace")
+        try:
+            data = json.loads(payload)
+        except ValueError:
+            data = {"text": payload}
+        data.setdefault("topic", msg.topic)
+        path, is_new = inbox_write(data)
+        latency_ms = (time.time() - t0) * 1000
+        log.info("recv topic=%s msg_id=%s new=%s inbox=%s %.1fms",
+                 msg.topic, data.get("msg_id"), is_new, path, latency_ms)
+        ack = {"msg_id": data.get("msg_id"), "muse_id": MUSE_ID,
+               "ack": "received", "inbox": os.path.basename(path),
+               "ts": time.time()}
+        client.publish(f"{TOPIC_PREFIX}/{MUSE_ID}/out",
+                       json.dumps(ack, ensure_ascii=False), qos=1)
+    except Exception as e:
+        log.exception("gagal proses pesan %s: %s", msg.topic, e)
+
+
+def heartbeat(client):
+    while True:
+        time.sleep(25)
+        try:
+            if client.is_connected():
+                client.publish(f"{TOPIC_PREFIX}/{MUSE_ID}/status",
+                               "online", qos=1, retain=True)
+        except Exception:
+            pass
+
+
+def main():
+    import threading
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
+                         client_id=f"wguard-mqtt-{MUSE_ID}")
+    client.will_set(f"{TOPIC_PREFIX}/{MUSE_ID}/status", "offline", qos=1, retain=True)
+    if MQTT_USER:
+        client.username_pw_set(MQTT_USER, MQTT_PASS)
+    client.on_connect = on_connect
+    client.on_disconnect = on_disconnect
+    client.on_message = on_message
+    client.reconnect_delay_set(min_delay=1, max_delay=30)
+    threading.Thread(target=heartbeat, args=(client,), daemon=True).start()
+    while True:
+        try:
+            log.info("connecting %s:%s ...", MQTT_HOST, MQTT_PORT)
+            client.connect(MQTT_HOST, MQTT_PORT, keepalive=30)
+            client.loop_forever()
+        except Exception as e:
+            log.warning("connect error: %s — coba lagi 5 dtk", e)
+            time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()
