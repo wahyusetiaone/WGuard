@@ -64,26 +64,41 @@ publik; (2) auto-ambil password via tunnel — tidak dipilih.
 ## Keep-alive (wg-mqtt terdaftar di supervise)
 
 Client didaftarkan ke supervise pola WGuard, bukan sekadar jalan sekali
-saat install:
+saat install. `supervise.sh` adalah satu-satunya tempat logika self-heal:
 
+- `install.sh` mendaftarkan modul ini ke supervise dengan menulis
+  `"true"` ke `~/workspace/wguard-mqtt/.supervise-enabled` saat install
+  awal. Tanpa flag itu supervise diam — modul yang terinstall di VM ini
+  ikut dicek, yang tidak terinstall tidak dicek.
 - `~/workspace/wguard-mqtt/supervise.sh` — penjaga client, dipanggil
-  tiap 5 menit via cron, saat install, dan setelah VM diganti.
-  Urutan ceknya: (1) tunnel `wgtcp` up dulu — kalau tunnel mati, jangan
-  start MQTT, tunggu tunnel up; (2) file kredensial ada; (3) proses
-  `muse-mqtt-client.py` untuk direktori ini masih hidup atau tidak —
-  kalau mati, nyalakan ulang. Reconnect ke broker ditangani client
-  sendiri (heartbeat status tiap 25 dtk + backoff auto-reconnect
-  paho 1..30 dtk). Semua aksi supervise dicatat di `supervise.log`.
+  tiap 5 menit via cron sistem dan via tugas runtime
+  `wguard-mqtt-client-watchdog` (interval 5 menit — pemicu yang bertahan
+  saat VM diganti). Urutan ceknya: (0) flag `.supervise-enabled`;
+  (1) dependensi pip `paho-mqtt` + `PySocks` (install ulang kalau hilang);
+  (2) daemon `cron` (nyalakan lagi kalau mati); (3) crontab sistem
+  (pasang ulang dua baris kalau hilang); (4) tunnel `wgtcp` up dulu —
+  kalau tunnel mati, jangan start MQTT, tunggu tunnel up; (5) file
+  kredensial ada; (6) proses `muse-mqtt-client.py` untuk direktori ini
+  masih hidup atau tidak — kalau mati, nyalakan ulang. Reconnect ke
+  broker ditangani client sendiri (heartbeat status tiap 25 dtk +
+  backoff auto-reconnect paho 1..30 dtk). Semua aksi supervise dicatat
+  di `supervise.log`, dan hasil tiap jalan ditulis ke
+  `.supervise-status` (`OK` / `REPAIRED` / `WAITING` / `FAILED` / `OFF`).
+- `BASE` dihitung dari lokasi `supervise.sh` sendiri, bukan `$HOME` —
+  cron sistem jalan dengan `HOME=/root`, dan supervise lama (pakai
+  `$HOME`) malah membuat direktori bayangan `/root/workspace/wguard-mqtt`
+  dan tidak pernah mengawasi client yang benar (terbukti 1 Des 2026).
 - Cron: `*/5 * * * * ~/workspace/wguard-mqtt/supervise.sh` dan
-  `* * * * * python3 ~/workspace/wguard-mqtt/hook-check-inbox.py`.
+  `* * * * * python3 ~/workspace/wguard-mqtt/hook-check-inbox.py --dir ~/workspace/wguard-mqtt/inbox --trigger ~/workspace/wguard-mqtt/TRIGGER`
+  (argumen eksplisit supaya hook tidak kena jebakan `$HOME` yang sama).
 
 Setelah VM diganti/direcycle: yang persisten di `~/workspace` adalah
-kode client, `mqtt-cred.json`, dan `supervise.sh` — crontab sistem ikut
-hilang bersama VM. Pulihkan sekali dengan menjalankan ulang
+kode client, `mqtt-cred.json`, flag `.supervise-enabled`, dan
+`supervise.sh` — crontab sistem, daemon cron, dan paket pip ikut hilang
+bersama VM. Tugas runtime watchdog (bertahan saat recycle) memicu
+`supervise.sh`, yang memulihkan sisanya sendiri. Menjalankan ulang
 `bash modules/mqtt/install.sh` (kredensial sudah ada, tidak minta
-password lagi) atau langsung
-`bash ~/workspace/wguard-mqtt/supervise.sh`; cron 5 menit ikut
-terpasang lagi oleh `install.sh`.
+password lagi) juga memulihkan semuanya.
 
 ## Menjawab inbox (tugas wg-mqtt, interval 2 menit)
 

@@ -49,3 +49,29 @@ HANYA untuk tes lokal). Crontab asli TIDAK disentuh
   Bug saat pasang: publisher pertama gagal konfirmasi karena paho butuh
   `loop_start()` untuk PUBACK QoS 1 (pesan tetap sampai, konfirmasi yang
   gagal) — diperbaiki dengan loop_start/loop_stop.
+
+## Supervise disatukan + flag install (1 Des 2026, Muse A live)
+- Masalah: VM ke-recycle ~18:30, client MQTT mati sejak ~17:35; supervise
+  sistem tidak pernah memperbaikinya karena (a) crontab sistem hilang +
+  daemon cron mati sehingga supervise tidak terpanggil, (b) supervise lama
+  memakai `$HOME` untuk BASE sedangkan cron sistem jalan dengan HOME=/root
+  — terbukti membuat direktori bayangan `/root/workspace/wguard-mqtt`
+  (supervise.log bayangan: "mqtt-cred.json belum ada") dan tidak pernah
+  mengawasi client yang benar, (c) paket pip paho-mqtt/PySocks hilang
+  dan supervise lama tidak menginstall ulang.
+- Perbaikan: semua logika self-heal dilipat ke `supervise.sh` (flag
+  `.supervise-enabled` = "true" ditulis install.sh saat install awal;
+  BASE dari lokasi script sendiri; urutan: flag -> pip -> daemon cron ->
+  crontab -> tunnel -> kredensial -> proses; hasil tiap jalan di
+  `.supervise-status`). Tugas runtime `wguard-mqtt-client-watchdog`
+  (interval 5 menit) jadi pemicu yang bertahan saat recycle — bodinya
+  tipis: jalankan supervise.sh, baca status, lapor hanya bila ada
+  perbaikan/gagal. Definisi tugasnya dikapalkan sebagai `cron-watchdog.md`
+  (WAJIB dibuat saat install, seperti jawab-inbox).
+- Teruji live di Muse A, 6/6: (A) jalan sehat dengan HOME=/root -> OK,
+  direktori bayangan tidak tersentuh; (B) flag dimatikan -> OFF;
+  (C) client di-kill -> nyala lagi + konek broker; (D) crontab dihapus ->
+  pulih; (E) daemon cron dimatikan -> nyala lagi; (F) paho+PySocks
+  dicopot -> install ulang + OK. Catatan uji: `pip3 uninstall` tanpa
+  `--break-system-packages` ditolak PEP 668 (diam-diam gagal) — pakai
+  flag itu untuk copot.

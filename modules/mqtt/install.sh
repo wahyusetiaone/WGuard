@@ -35,24 +35,41 @@
 # di-recycle), jalan via supervise.sh + cron 5 menit — BUKAN systemd.
 #
 # KEEP-ALIVE (wg-mqtt terdaftar di supervise):
-#   supervise.sh adalah penjaga client: tiap dipanggil (cron 5 menit,
+#   supervise.sh adalah SATU-SATUNYA tempat logika self-heal client.
+#   install.sh mendaftarkan modul ini ke supervise dengan menulis
+#   "true" ke ~/workspace/wguard-mqtt/.supervise-enabled saat install
+#   awal — tanpa flag itu supervise diam (client tidak dicek).
+#   Tiap dipanggil (cron sistem 5 menit, tugas runtime watchdog 5 menit,
 #   saat install, dan setelah VM diganti) ia memeriksa, berurutan:
-#     1. tunnel wgtcp up dulu — kalau tunnel mati, JANGAN start MQTT,
+#     0. flag .supervise-enabled == "true" — kalau tidak, diam;
+#     1. dependensi pip paho-mqtt + PySocks — hilang tiap VM diganti,
+#        install ulang di sini;
+#     2. daemon cron — mati tiap VM diganti, nyalakan lagi (install paket
+#        cron dulu kalau binary-nya tidak ada);
+#     3. crontab sistem — hilang tiap VM diganti, pasang ulang dua baris
+#        (supervise + hook);
+#     4. tunnel wgtcp up dulu — kalau tunnel mati, JANGAN start MQTT,
 #        tunggu tunnel up (client tidak bisa konek tanpa tunnel);
-#     2. file kredensial ada — tanpa itu jangan start (hindari loop
+#     5. file kredensial ada — tanpa itu jangan start (hindari loop
 #        reconnect yang gagal auth terus-menerus);
-#     3. proses muse-mqtt-client.py untuk BASE ini masih hidup atau tidak
+#     6. proses muse-mqtt-client.py untuk BASE ini masih hidup atau tidak
 #        — kalau mati, nyalakan ulang. Reconnect ke broker ditangani
 #        client sendiri (heartbeat status tiap 25 dtk + backoff
-#        auto-reconnect paho 1..30 dtk), supervise hanya memastikan
-#        prosesnya ada.
-#   Catatan jujur soal recycle: crontab sistem IKUT HILANG saat VM
-#   diganti (sama seperti setting sistem lain). Yang persisten di
-#   ~/workspace: kode client, mqtt-cred.json, dan supervise.sh ini.
-#   Setelah VM diganti, pulihkan sekali dengan menjalankan ulang
-#   install.sh modul ini (idempotent — kredensial sudah ada, jadi tidak
-#   minta password lagi) atau langsung `bash ~/workspace/wguard-mqtt/supervise.sh`;
-#   cron 5 menit ikut terpasang lagi oleh install.sh.
+#        auto-reconnect paho 1..30 dtk).
+#   Hasil tiap jalan ditulis ke ~/.supervise-status (OK / REPAIRED /
+#   WAITING / FAILED / OFF) supaya pemanggil bisa melapor.
+#   BASE dihitung dari lokasi script ini sendiri, BUKAN $HOME — cron
+#   sistem jalan dengan HOME=/root, dan supervise lama (pakai $HOME)
+#   malah membuat direktori bayangan /root/workspace/wguard-mqtt dan
+#   tidak pernah mengawasi client yang benar.
+#   Catatan jujur soal recycle: crontab sistem, daemon cron, dan paket
+#   pip IKUT HILANG saat VM diganti (sama seperti setting sistem lain).
+#   Yang persisten di ~/workspace: kode client, mqtt-cred.json, flag
+#   .supervise-enabled, dan supervise.sh ini. Tugas runtime watchdog
+#   (wguard-mqtt-client-watchdog, interval 5 menit — dibuat Muse saat
+#   install, lihat 6c) bertahan saat recycle dan memicu supervise.sh,
+#   yang memulihkan sisanya sendiri. Menjalankan ulang install.sh
+#   (idempotent) juga memulihkan semuanya.
 #
 # TUGAS JAWAB-INBOX (wg-mqtt, interval 2 menit) — WAJIB saat install:
 #   install.sh memasang publish-reply.py + cron-jawab-inbox.md
@@ -159,6 +176,12 @@ python3 -c "import paho.mqtt.client; print('paho ok')"
 python3 -c "import socks" 2>/dev/null || pip3 install --break-system-packages PySocks 2>/dev/null || pip3 install PySocks
 python3 -c "import socks; print('pysocks ok')"
 
+# ---------- 3b. Daftarkan modul ke supervise (flag "true") ----------
+# supervise.sh hanya mengawasi client bila flag ini "true" — modul yang
+# terinstall di VM ini ikut dicek, yang tidak terinstall tidak dicek.
+echo "true" > "$BASE/.supervise-enabled"
+echo "modul terdaftar di supervise ($BASE/.supervise-enabled = true)"
+
 # ---------- 4. Kredensial ----------
 NO_CRED=0
 CRED_FILE="$BASE/mqtt-cred.json"
@@ -180,30 +203,94 @@ fi
 cat > "$BASE/supervise.sh" <<EOF
 #!/usr/bin/env bash
 # WGuard-MQTT client supervise — KEEP-ALIVE wg-mqtt.
-# Dipanggil tiap 5 menit via cron, saat install, dan setelah VM diganti
-# (jalankan ulang install.sh modul ini atau script ini langsung).
-# Urutan cek (jangan dibalik): tunnel dulu, kredensial, baru proses.
+# Satu-satunya tempat logika self-heal client. Dipanggil tiap 5 menit
+# via cron sistem DAN via tugas runtime wguard-mqtt-client-watchdog
+# (yang terakhir ini yang bertahan saat VM di-recycle).
+#
+# Pendaftaran modul (flag install): install.sh menulis "true" ke
+# \$BASE/.supervise-enabled saat install awal. Tanpa flag itu supervise
+# diam — client tidak dicek. Jadi: modul terinstall di VM ini => client
+# ikut dicek; modul tidak ada => tidak dicek.
+#
+# BASE dihitung dari lokasi script ini sendiri, BUKAN \$HOME — cron
+# sistem jalan dengan HOME=/root (jebakan: supervise lama malah membuat
+# direktori bayangan /root/workspace/wguard-mqtt dan tidak pernah
+# mengawasi client yang benar).
+#
+# Urutan cek (jangan dibalik): flag -> dependensi pip -> daemon cron ->
+# crontab -> tunnel -> kredensial -> proses client.
+# Hasil tiap jalan ditulis ke \$BASE/.supervise-status (satu baris:
+# OK / REPAIRED <aksi> / WAITING <alasan> / FAILED <alasan> / OFF)
+# supaya pemanggil (tugas runtime) bisa melapor tanpa membaca log panjang.
 # File ini dibuat oleh modules/mqtt/install.sh; JANGAN edit manual kecuali perlu.
 set -u
-BASE="\$HOME/workspace/wguard-mqtt"
+SCRIPT_DIR="\$(cd "\$(dirname "\$0")" && pwd)"
+BASE="\$SCRIPT_DIR"
 export MUSE_ID="$MUSE_ID"
 export WGUARD_MQTT_HOST="$MQTT_HOST"
 export WGUARD_MQTT_PORT="$MQTT_PORT"
 export WGUARD_MQTT_CRED_FILE="\$BASE/mqtt-cred.json"
 export WGUARD_MQTT_DIR="\$BASE"
+FLAG_FILE="\$BASE/.supervise-enabled"
+STATUS_FILE="\$BASE/.supervise-status"
+REPAIRS=""
 log() { echo "\$(date '+%F %T') supervise: \$*" >> "\$BASE/supervise.log"; }
-# 1. tunnel WGuard up dulu (wgtcp jalan) — kalau tunnel mati, jangan start MQTT
-pgrep -f "wgtcp" >/dev/null 2>&1 || { log "tunnel wgtcp belum up — tunggu, client tidak dinyalakan"; exit 0; }
-# 2. tanpa kredensial: jangan start (hindari crash-loop reconnect auth gagal)
-[ -f "\$BASE/mqtt-cred.json" ] || { log "mqtt-cred.json belum ada — tunggu password, client tidak dinyalakan"; exit 0; }
-# 3. proses client untuk BASE ini masih hidup?
-if pgrep -f "\$BASE/muse-mqtt-client.py" >/dev/null 2>&1; then
+repair() { REPAIRS="\${REPAIRS:+\$REPAIRS, }\$1"; log "perbaiki: \$1"; }
+status() { printf '%s %s %s\\n' "\$1" "\$(date '+%F %T')" "\$2" > "\$STATUS_FILE"; }
+# 0. flag install — modul belum terdaftar = jangan cek apa-apa
+if [ "\$(cat "\$FLAG_FILE" 2>/dev/null)" != "true" ]; then
+  status OFF "modul tidak terdaftar di supervise"
   exit 0
 fi
-log "client \$MUSE_ID mati/tidak ada — nyalakan ulang"
+# 1. dependensi Python (hilang tiap VM di-recycle — install ulang di sini)
+if ! python3 -c "import paho.mqtt.client, socks" 2>/dev/null; then
+  pip3 install --break-system-packages paho-mqtt PySocks >/dev/null 2>&1 || pip3 install paho-mqtt PySocks >/dev/null 2>&1
+  if python3 -c "import paho.mqtt.client, socks" 2>/dev/null; then
+    repair "install ulang paho-mqtt+PySocks"
+  else
+    log "GAGAL install paho-mqtt/PySocks — client tidak bisa start"
+    status FAILED "pip install paho-mqtt/PySocks gagal"
+    exit 1
+  fi
+fi
+# 2. daemon cron (mati tiap VM di-recycle — nyalakan lagi)
+if ! pgrep -x cron >/dev/null 2>&1; then
+  if [ -x /usr/sbin/cron ]; then
+    /usr/sbin/cron && repair "daemon cron dinyalakan"
+  elif command -v apt-get >/dev/null 2>&1; then
+    timeout 180 apt-get install -y cron >/dev/null 2>&1 && /usr/sbin/cron && repair "paket cron diinstall + daemon dinyalakan"
+  fi
+  pgrep -x cron >/dev/null 2>&1 || { log "daemon cron tetap mati"; status FAILED "daemon cron tidak bisa dinyalakan"; exit 1; }
+fi
+# 3. crontab sistem (hilang tiap VM di-recycle — pasang ulang)
+if ! crontab -l 2>/dev/null | grep -q "wguard-mqtt/supervise.sh"; then
+  (crontab -l 2>/dev/null | grep -v "wguard-mqtt/supervise.sh" | grep -v "wguard-mqtt/hook-check-inbox.py" || true
+   echo "*/5 * * * * \$BASE/supervise.sh >/dev/null 2>&1"
+   echo "* * * * * python3 \$BASE/hook-check-inbox.py --dir \$BASE/inbox --trigger \$BASE/TRIGGER >> \$BASE/hook.log 2>&1") | crontab - && repair "crontab sistem dipulihkan"
+fi
+# 4. tunnel WGuard up dulu (wgtcp jalan) — kalau tunnel mati, jangan start MQTT
+pgrep -f "wgtcp" >/dev/null 2>&1 || { log "tunnel wgtcp belum up — tunggu, client tidak dinyalakan"; status WAITING "tunnel wgtcp belum up"; exit 0; }
+# 5. tanpa kredensial: jangan start (hindari crash-loop reconnect auth gagal)
+[ -f "\$BASE/mqtt-cred.json" ] || { log "mqtt-cred.json belum ada — tunggu password, client tidak dinyalakan"; status WAITING "mqtt-cred.json belum ada"; exit 0; }
+# 6. proses client untuk BASE ini masih hidup?
+if pgrep -f "\$BASE/muse-mqtt-client.py" >/dev/null 2>&1; then
+  if [ -n "\$REPAIRS" ]; then status REPAIRED "\$REPAIRS"; else status OK "client hidup"; fi
+  exit 0
+fi
+log "client $MUSE_ID mati/tidak ada — nyalakan ulang"
 nohup python3 "\$BASE/muse-mqtt-client.py" >> "\$BASE/client.log" 2>&1 &
-log "client \$MUSE_ID dimulai pid \$!"
-echo "client \$MUSE_ID dimulai pid \$!"
+NEWPID=\$!
+log "client $MUSE_ID dimulai pid \$NEWPID"
+repair "client dinyalakan ulang (pid \$NEWPID)"
+sleep 2
+if pgrep -f "\$BASE/muse-mqtt-client.py" >/dev/null 2>&1; then
+  status REPAIRED "\$REPAIRS"
+  echo "client $MUSE_ID dimulai pid \$NEWPID"
+  exit 0
+fi
+log "client $MUSE_ID gagal start — lihat \$BASE/client.log"
+status FAILED "client gagal start"
+exit 1
 EOF
 chmod +x "$BASE/supervise.sh"
 
@@ -214,7 +301,7 @@ else
     echo "== [$MUSE_ID] cron supervise tiap 5 menit + hook tiap menit =="
     (crontab -l 2>/dev/null | grep -v "wguard-mqtt/supervise.sh" | grep -v "wguard-mqtt/hook-check-inbox.py" || true
      echo "*/5 * * * * $BASE/supervise.sh >/dev/null 2>&1"
-     echo "* * * * * python3 $BASE/hook-check-inbox.py >> $BASE/hook.log 2>&1") | crontab -
+     echo "* * * * * python3 $BASE/hook-check-inbox.py --dir $BASE/inbox --trigger $BASE/TRIGGER >> $BASE/hook.log 2>&1") | crontab -
 fi
 
 # ---------- 6b. Tugas jawab-inbox (WAJIB — seperti supervise) ----------
@@ -232,6 +319,28 @@ else
     echo "  judul: WGuard-MQTT — jawab inbox $MUSE_ID"
     echo "  body: isi file tersebut (sudah berisi id Muse ini)."
     echo "Tanpa tugas ini, Muse ini TIDAK menjawab pesan panel."
+fi
+
+# ---------- 6c. Tugas watchdog client (WAJIB — seperti jawab-inbox) ----------
+# supervise.sh memulihkan semuanya sendiri, TAPI hanya kalau dipanggil.
+# Pemicu cron sistem mati saat VM diganti — jadi tugas runtime ini
+# (bertahan saat recycle) adalah pemicu yang memanggil supervise.sh
+# tiap 5 menit. Shell tidak bisa membuat runtime cron; Muse yang
+# menjalankan install ini WAJIB membuat tugas wguard-mqtt-client-watchdog
+# (interval 5 menit) dari $BASE/cron-watchdog.md, sekali saja.
+# (File itu dipasang di bawah, id sudah diganti id Muse ini.)
+sed "s/{MUSE_ID}/$MUSE_ID/g" "$SCRIPT_DIR/cron-watchdog.md" > "$BASE/cron-watchdog.md"
+echo "tugas watchdog client: $BASE/cron-watchdog.md (id wguard-mqtt-client-watchdog, interval 5 menit)"
+if ls "$HOME"/workspace/cron.d/minutely/wguard-mqtt-client-watchdog__interval@5m.md >/dev/null 2>&1; then
+    echo "tugas watchdog client SUDAH ADA (wguard-mqtt-client-watchdog, interval 5 menit)."
+else
+    echo ""
+    echo "WAJIB — TUGAS WATCHDOG CLIENT BELUM ADA:"
+    echo "Buat runtime cron dari $BASE/cron-watchdog.md sekarang:"
+    echo "  id: wguard-mqtt-client-watchdog | interval: 5 menit | timeout: 600 dtk"
+    echo "  judul: WGuard-MQTT — watchdog client $MUSE_ID"
+    echo "  body: isi file tersebut (sudah berisi id Muse ini)."
+    echo "Tanpa tugas ini, supervise tidak terpanggil setelah VM diganti."
 fi
 
 # ---------- 7. Start (hanya bila ada kredensial) ----------
