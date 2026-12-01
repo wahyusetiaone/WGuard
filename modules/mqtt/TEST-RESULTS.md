@@ -50,6 +50,28 @@ HANYA untuk tes lokal). Crontab asli TIDAK disentuh
   `loop_start()` untuk PUBACK QoS 1 (pesan tetap sampai, konfirmasi yang
   gagal) — diperbaiki dengan loop_start/loop_stop.
 
+## Hook jawab-inbox ganti cron 2 menit (1 Des 2026, Muse A live)
+- Masalah: cron jawab-inbox membangunkan Muse tiap 2 menit walau inbox
+  kosong (720x sehari), dan jawaban bisa telat sampai 2 menit.
+- Perbaikan: hook runtime `wguard-mqtt-jawab-inbox` (poll 30 detik).
+  Script `hook-jawab-inbox.sh` scan inbox tiap poll; ada pesan baru ->
+  `wake`, kosong -> `silent`. Worker mengklaim pesan dulu (`.claimed`)
+  supaya tidak dijawab dua kali bila dua wake berdekatan; klaim basi
+  (>10 menit) dihapus script supaya pesan dibangunkan lagi. Gagal publish
+  -> hapus klaim, jangan tandai `.done`, hook membangunkan lagi.
+- Hook dikapalkan di modul (`hook-jawab-inbox.sh` + `hook-jawab-inbox.md`,
+  WAJIB dibuat saat install seperti jawab-inbox dulu) supaya semua Muse
+  pakai hook yang sama, bukan buat sendiri-sendiri. `supervise.sh`
+  memantau file script hook di `~/hooks/scripts/` (pulihkan bila hilang)
+  dalam gate flag yang sama seperti client — definisi hook-nya sendiri
+  milik runtime dan ikut pulih bersama runtime.
+- `cron-jawab-inbox.md` + `hook-check-inbox.py` (mekanisme TRIGGER lama)
+  dihapus dari modul; cron jawab-inbox 2 menit dihapus setelah hook aktif.
+- Uji live di Muse A (menyusul setelah hook dibuat): dry_run hook
+  (silent saat inbox kosong, wake saat ada pesan tes), hook aktif +
+  cron dihapus, pesan tes dari panel dijawab via hook (bubble Muse
+  tampil di panel).
+
 ## Supervise disatukan + flag install (1 Des 2026, Muse A live)
 - Masalah: VM ke-recycle ~18:30, client MQTT mati sejak ~17:35; supervise
   sistem tidak pernah memperbaikinya karena (a) crontab sistem hilang +

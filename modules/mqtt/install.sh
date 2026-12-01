@@ -71,13 +71,17 @@
 #   yang memulihkan sisanya sendiri. Menjalankan ulang install.sh
 #   (idempotent) juga memulihkan semuanya.
 #
-# TUGAS JAWAB-INBOX (wg-mqtt, interval 2 menit) — WAJIB saat install:
-#   install.sh memasang publish-reply.py + cron-jawab-inbox.md
-#   (definisi tugas, id sudah diganti id Muse ini) ke $BASE.
-#   Shell TIDAK BISA membuat runtime cron — Muse yang menjalankan
-#   install WAJIB membuat tugas itu sendiri sekali saja dari file
-#   tersebut (id wguard-mqtt-jawab-inbox, interval 2 menit).
-#   Tanpa tugas itu, pesan panel hanya sampai inbox, tidak pernah dijawab.
+# HOOK JAWAB-INBOX (wg-mqtt, poll 30 detik) — WAJIB saat install:
+#   install.sh memasang publish-reply.py + hook-jawab-inbox.md
+#   (definisi hook, id sudah diganti id Muse ini) ke $BASE, dan script
+#   polling hook-jawab-inbox.sh ke ~/hooks/scripts/.
+#   Shell TIDAK BISA membuat runtime hook — Muse yang menjalankan
+#   install WAJIB membuat hook itu sendiri sekali saja dari file
+#   tersebut (id wguard-mqtt-jawab-inbox, poll 30 detik).
+#   Tanpa hook itu, pesan panel hanya sampai inbox, tidak pernah dijawab.
+#   Hook MENGGANTIKAN cron jawab-inbox 2 menit: cron membangunkan Muse
+#   tiap 2 menit walau inbox kosong; hook hanya membangunkan bila ada
+#   pesan panel baru (script ringan cek inbox tiap 30 detik).
 #
 # Env yang dihormati (opsional):
 #   MQTT_PASS, MUSE_ID (override darurat), WGUARD_MQTT_HOST (default
@@ -161,12 +165,15 @@ echo "Identitas Muse ini: $MUSE_ID (IP $MY_IP)"
 
 # ---------- 3. Install kode ----------
 mkdir -p "$BASE/inbox" "$BASE/logs"
-cp "$SCRIPT_DIR/muse-mqtt-client.py" "$SCRIPT_DIR/hook-check-inbox.py" "$SCRIPT_DIR/publish-reply.py" "$BASE/"
-chmod +x "$BASE/muse-mqtt-client.py" "$BASE/hook-check-inbox.py" "$BASE/publish-reply.py"
-# Identitas untuk publish-reply.py + definisi tugas jawab-inbox (id diganti)
+cp "$SCRIPT_DIR/muse-mqtt-client.py" "$SCRIPT_DIR/hook-jawab-inbox.sh" "$SCRIPT_DIR/publish-reply.py" "$BASE/"
+chmod +x "$BASE/muse-mqtt-client.py" "$BASE/hook-jawab-inbox.sh" "$BASE/publish-reply.py"
+# Identitas untuk publish-reply.py + definisi hook jawab-inbox (id diganti)
 printf '%s' "$MUSE_ID" > "$BASE/muse-id"
-sed "s/{MUSE_ID}/$MUSE_ID/g" "$SCRIPT_DIR/cron-jawab-inbox.md" > "$BASE/cron-jawab-inbox.md"
-echo "tugas jawab-inbox: $BASE/cron-jawab-inbox.md (id wguard-mqtt-jawab-inbox, interval 2 menit)"
+sed "s/{MUSE_ID}/$MUSE_ID/g" "$SCRIPT_DIR/hook-jawab-inbox.md" > "$BASE/hook-jawab-inbox.md"
+mkdir -p "$HOME/hooks/scripts"
+cp "$BASE/hook-jawab-inbox.sh" "$HOME/hooks/scripts/wguard-mqtt-jawab-inbox.sh"
+chmod +x "$HOME/hooks/scripts/wguard-mqtt-jawab-inbox.sh"
+echo "hook jawab-inbox: $BASE/hook-jawab-inbox.md (id wguard-mqtt-jawab-inbox, poll 30 detik)"
 
 echo "== [$MUSE_ID] install paho-mqtt =="
 python3 -c "import paho.mqtt.client" 2>/dev/null || pip3 install --break-system-packages paho-mqtt 2>/dev/null || pip3 install paho-mqtt
@@ -218,7 +225,7 @@ cat > "$BASE/supervise.sh" <<EOF
 # mengawasi client yang benar).
 #
 # Urutan cek (jangan dibalik): flag -> dependensi pip -> daemon cron ->
-# crontab -> tunnel -> kredensial -> proses client.
+# crontab -> tunnel -> kredensial -> proses client -> hook jawab-inbox.
 # Hasil tiap jalan ditulis ke \$BASE/.supervise-status (satu baris:
 # OK / REPAIRED <aksi> / WAITING <alasan> / FAILED <alasan> / OFF)
 # supaya pemanggil (tugas runtime) bisa melapor tanpa membaca log panjang.
@@ -263,34 +270,54 @@ if ! pgrep -x cron >/dev/null 2>&1; then
   pgrep -x cron >/dev/null 2>&1 || { log "daemon cron tetap mati"; status FAILED "daemon cron tidak bisa dinyalakan"; exit 1; }
 fi
 # 3. crontab sistem (hilang tiap VM di-recycle — pasang ulang)
+#    Baris hook-check-inbox.py lama (mekanisme TRIGGER, sudah diganti
+#    hook runtime) dihapus bila masih ada.
+if crontab -l 2>/dev/null | grep -q "hook-check-inbox.py"; then
+  (crontab -l 2>/dev/null | grep -v "hook-check-inbox.py" || true) | crontab - && repair "baris hook-check-inbox.py lama dihapus dari crontab"
+fi
 if ! crontab -l 2>/dev/null | grep -q "wguard-mqtt/supervise.sh"; then
-  (crontab -l 2>/dev/null | grep -v "wguard-mqtt/supervise.sh" | grep -v "wguard-mqtt/hook-check-inbox.py" || true
-   echo "*/5 * * * * \$BASE/supervise.sh >/dev/null 2>&1"
-   echo "* * * * * python3 \$BASE/hook-check-inbox.py --dir \$BASE/inbox --trigger \$BASE/TRIGGER >> \$BASE/hook.log 2>&1") | crontab - && repair "crontab sistem dipulihkan"
+  (crontab -l 2>/dev/null | grep -v "wguard-mqtt/supervise.sh" || true
+   echo "*/5 * * * * \$BASE/supervise.sh >/dev/null 2>&1") | crontab - && repair "crontab sistem dipulihkan"
 fi
 # 4. tunnel WGuard up dulu (wgtcp jalan) — kalau tunnel mati, jangan start MQTT
 pgrep -f "wgtcp" >/dev/null 2>&1 || { log "tunnel wgtcp belum up — tunggu, client tidak dinyalakan"; status WAITING "tunnel wgtcp belum up"; exit 0; }
 # 5. tanpa kredensial: jangan start (hindari crash-loop reconnect auth gagal)
 [ -f "\$BASE/mqtt-cred.json" ] || { log "mqtt-cred.json belum ada — tunggu password, client tidak dinyalakan"; status WAITING "mqtt-cred.json belum ada"; exit 0; }
 # 6. proses client untuk BASE ini masih hidup?
-if pgrep -f "\$BASE/muse-mqtt-client.py" >/dev/null 2>&1; then
-  if [ -n "\$REPAIRS" ]; then status REPAIRED "\$REPAIRS"; else status OK "client hidup"; fi
-  exit 0
-fi
-log "client $MUSE_ID mati/tidak ada — nyalakan ulang"
-nohup python3 "\$BASE/muse-mqtt-client.py" >> "\$BASE/client.log" 2>&1 &
-NEWPID=\$!
-log "client $MUSE_ID dimulai pid \$NEWPID"
-repair "client dinyalakan ulang (pid \$NEWPID)"
-sleep 2
-if pgrep -f "\$BASE/muse-mqtt-client.py" >/dev/null 2>&1; then
-  status REPAIRED "\$REPAIRS"
+if ! pgrep -f "\$BASE/muse-mqtt-client.py" >/dev/null 2>&1; then
+  log "client $MUSE_ID mati/tidak ada — nyalakan ulang"
+  nohup python3 "\$BASE/muse-mqtt-client.py" >> "\$BASE/client.log" 2>&1 &
+  NEWPID=\$!
+  log "client $MUSE_ID dimulai pid \$NEWPID"
+  repair "client dinyalakan ulang (pid \$NEWPID)"
+  sleep 2
+  if ! pgrep -f "\$BASE/muse-mqtt-client.py" >/dev/null 2>&1; then
+    log "client $MUSE_ID gagal start — lihat \$BASE/client.log"
+    status FAILED "client gagal start"
+    exit 1
+  fi
   echo "client $MUSE_ID dimulai pid \$NEWPID"
-  exit 0
 fi
-log "client $MUSE_ID gagal start — lihat \$BASE/client.log"
-status FAILED "client gagal start"
-exit 1
+# 7. hook jawab-inbox — pastikan script polling-nya tetap ada.
+#    Blok ini jalan bila modul aktif, sama seperti client (flag di atas):
+#    kalau file di ~/hooks/scripts/ hilang/diubah, pulihkan dari \$BASE.
+#    (Definisi hook-nya sendiri milik runtime — seperti cron — dan ikut
+#    pulih bersama runtime; yang dijaga di sini adalah file script-nya.)
+HOOKS_DIR="\$(dirname "\$(dirname "\$BASE")")/hooks/scripts"
+HOOK_SRC="\$BASE/hook-jawab-inbox.sh"
+HOOK_DST="\$HOOKS_DIR/wguard-mqtt-jawab-inbox.sh"
+if [ -f "\$HOOK_SRC" ]; then
+  mkdir -p "\$HOOKS_DIR" 2>/dev/null || true
+  if [ ! -f "\$HOOK_DST" ] || [ ! -x "\$HOOK_DST" ]; then
+    cp "\$HOOK_SRC" "\$HOOK_DST" && chmod +x "\$HOOK_DST" && repair "script hook jawab-inbox dipulihkan ke \$HOOK_DST"
+  elif ! cmp -s "\$HOOK_SRC" "\$HOOK_DST"; then
+    cp "\$HOOK_SRC" "\$HOOK_DST" && chmod +x "\$HOOK_DST" && repair "script hook jawab-inbox diperbarui ke \$HOOK_DST"
+  fi
+else
+  log "hook-jawab-inbox.sh tidak ada di \$BASE — lewati pantau hook"
+fi
+if [ -n "\$REPAIRS" ]; then status REPAIRED "\$REPAIRS"; else status OK "client hidup"; fi
+exit 0
 EOF
 chmod +x "$BASE/supervise.sh"
 
@@ -298,28 +325,26 @@ chmod +x "$BASE/supervise.sh"
 if [ "${WGUARD_MQTT_NO_CRON:-}" = "1" ]; then
     echo "(tes: cron dilewati karena WGUARD_MQTT_NO_CRON=1)"
 else
-    echo "== [$MUSE_ID] cron supervise tiap 5 menit + hook tiap menit =="
+    echo "== [$MUSE_ID] cron supervise tiap 5 menit =="
     (crontab -l 2>/dev/null | grep -v "wguard-mqtt/supervise.sh" | grep -v "wguard-mqtt/hook-check-inbox.py" || true
-     echo "*/5 * * * * $BASE/supervise.sh >/dev/null 2>&1"
-     echo "* * * * * python3 $BASE/hook-check-inbox.py --dir $BASE/inbox --trigger $BASE/TRIGGER >> $BASE/hook.log 2>&1") | crontab -
+     echo "*/5 * * * * $BASE/supervise.sh >/dev/null 2>&1") | crontab -
 fi
 
-# ---------- 6b. Tugas jawab-inbox (WAJIB — seperti supervise) ----------
-# Shell tidak bisa membuat runtime cron; Muse yang menjalankan install
-# ini WAJIB membuat tugas wguard-mqtt-jawab-inbox (interval 2 menit)
-# dari $BASE/cron-jawab-inbox.md, sekali saja. Tanpa itu pesan panel
-# hanya sampai inbox, tidak pernah dijawab. Cek apakah sudah ada:
-if ls "$HOME"/workspace/cron.d/minutely/wguard-mqtt-jawab-inbox__interval@2m.md >/dev/null 2>&1; then
-    echo "tugas jawab-inbox SUDAH ADA (wguard-mqtt-jawab-inbox, interval 2 menit)."
-else
-    echo ""
-    echo "WAJIB — TUGAS JAWAB-INBOX BELUM ADA:"
-    echo "Buat runtime cron dari $BASE/cron-jawab-inbox.md sekarang:"
-    echo "  id: wguard-mqtt-jawab-inbox | interval: 2 menit | timeout: 600 dtk"
-    echo "  judul: WGuard-MQTT — jawab inbox $MUSE_ID"
-    echo "  body: isi file tersebut (sudah berisi id Muse ini)."
-    echo "Tanpa tugas ini, Muse ini TIDAK menjawab pesan panel."
-fi
+# ---------- 6b. Hook jawab-inbox (WAJIB — seperti supervise) ----------
+# Shell tidak bisa membuat runtime hook; Muse yang menjalankan install
+# ini WAJIB memastikan hook wguard-mqtt-jawab-inbox (poll 30 detik)
+# sudah ada — cek dulu (daftar hook), kalau belum ada buat dari
+# $BASE/hook-jawab-inbox.md, sekali saja. Tanpa itu pesan panel hanya
+# sampai inbox, tidak pernah dijawab.
+echo ""
+echo "WAJIB — HOOK JAWAB-INBOX:"
+echo "Pastikan runtime hook ini sudah ada (cek daftar hook dulu):"
+echo "  id: wguard-mqtt-jawab-inbox | poll: 30 detik | timeout: 600 dtk"
+echo "  judul: WGuard-MQTT — jawab inbox $MUSE_ID (hook)"
+echo "  script: ~/hooks/scripts/wguard-mqtt-jawab-inbox.sh"
+echo "  prompt: isi $BASE/hook-jawab-inbox.md (sudah berisi id Muse ini)."
+echo "Kalau cron jawab-inbox 2 menit (wguard-mqtt-jawab-inbox) masih ada,"
+echo "hapus cron itu setelah hook aktif — hook menggantikannya."
 
 # ---------- 6c. Tugas watchdog client (WAJIB — seperti jawab-inbox) ----------
 # supervise.sh memulihkan semuanya sendiri, TAPI hanya kalau dipanggil.

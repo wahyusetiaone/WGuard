@@ -4,7 +4,7 @@
 Tugasnya cuma satu dan ringan: pegang koneksi MQTT ke broker Cloud D,
 terima pesan panel <1 detik, tulis ke inbox lokal, kirim ack.
 Daemon ini BUKAN Muse-nya — Muse dibangunkan terpisah oleh
-hook-check-inbox.py (cek inbox tiap ~15 dtk, bangun hanya bila ada surat).
+hook-jawab-inbox.sh (hook runtime: cek inbox tiap 30 dtk, bangun hanya bila ada surat).
 
 Jalankan:
   MUSE_ID=muse-a MQTT_HOST=10.200.200.1 MQTT_USER=wguard-mqtt \\
