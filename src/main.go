@@ -15,6 +15,14 @@
 //     works without adding a forward per port.
 //
 // The private key is read from the wg config file and never logged.
+//
+// v1.2.0: forwards are configurable via repeatable flags, added on top of
+// the built-in defaults (no rebuild needed to add a port):
+//   -forward local=tunnel   outbound, e.g. -forward 127.0.0.1:18089=10.200.200.31:8080
+//   -reverse tunnel=local   inbound,  e.g. -reverse 10.200.200.4:8080=127.0.0.1:8080
+// Built-in defaults: forward 127.0.0.1:15555 -> 10.200.200.3:5555 (ADB),
+// 127.0.0.1:18088 -> 10.200.200.1:8088 (panel); reverse <own-tunnel-IP>:22
+// -> 127.0.0.1:22 (SSH into this VM); SOCKS5 on 127.0.0.1:18000.
 package main
 
 import (
@@ -328,6 +336,51 @@ func forwardTCP(listenAddr string, tnet *netstack.Net, target netip.AddrPort) {
 }
 
 // ---------------------------------------------------------------------------
+// Reverse forward INTO the tunnel (Muse D pattern).
+// forwardTCP listens on localhost and dials out through the tunnel; this is
+// the opposite direction: listen INSIDE the netstack on our own tunnel
+// address, and proxy each accepted connection out to a localhost service
+// on the host. That is how a tunnel peer can reach a service on this VM
+// (e.g. SSH to 10.200.200.4:22) without a kernel TUN device: the inbound
+// TCP connection is accepted in userspace by the netstack and forwarded
+// to 127.0.0.1, byte-copied both ways.
+// ---------------------------------------------------------------------------
+
+func forwardReverse(listenAddr netip.AddrPort, tnet *netstack.Net, target string) {
+	ln, err := tnet.ListenTCPAddrPort(listenAddr)
+	if err != nil {
+		log.Fatalf("reverse listen %s: %v", listenAddr, err)
+	}
+	log.Printf("reverse forward %s -> %s", listenAddr, target)
+	for {
+		client, err := ln.Accept()
+		if err != nil {
+			log.Printf("reverse accept %s: %v", listenAddr, err)
+			continue
+		}
+		go func(client net.Conn) {
+			defer client.Close()
+			remote, err := net.Dial("tcp", target)
+			if err != nil {
+				log.Printf("reverse dial %s: %v", target, err)
+				return
+			}
+			defer remote.Close()
+			done := make(chan struct{}, 2)
+			go func() {
+				io.Copy(remote, client)
+				done <- struct{}{}
+			}()
+			go func() {
+				io.Copy(client, remote)
+				done <- struct{}{}
+			}()
+			<-done
+		}(client)
+	}
+}
+
+// ---------------------------------------------------------------------------
 // SOCKS5 proxy through the tunnel (generic gateway, no per-port forwards).
 // One listener on 127.0.0.1:18000: any TCP target inside the tunnel
 // (10.200.200.0/24) can be reached via SOCKS5, e.g. SSH:
@@ -437,12 +490,63 @@ func handleSOCKS5(client net.Conn, tnet *netstack.Net) {
 }
 
 // ---------------------------------------------------------------------------
+// Repeatable -forward / -reverse flags (v1.2.0).
+// Both are ADDITIONAL on top of the built-in defaults, never a replacement.
+// A malformed spec fails fast at startup with a clear message; it is never
+// silently skipped.
+// ---------------------------------------------------------------------------
+
+type multiFlag []string
+
+func (m *multiFlag) String() string { return strings.Join(*m, ",") }
+func (m *multiFlag) Set(v string) error {
+	*m = append(*m, v)
+	return nil
+}
+
+// -forward local=tunnel, e.g. 127.0.0.1:18089=10.200.200.31:8080
+func parseForwardSpec(spec string) (listen string, target netip.AddrPort, err error) {
+	listen, targetStr, ok := strings.Cut(spec, "=")
+	if !ok || listen == "" || targetStr == "" {
+		return "", netip.AddrPort{}, fmt.Errorf("bad -forward %q: want listen=target, e.g. 127.0.0.1:18089=10.200.200.31:8080", spec)
+	}
+	if _, err := net.ResolveTCPAddr("tcp", listen); err != nil {
+		return "", netip.AddrPort{}, fmt.Errorf("bad -forward %q: bad listen address: %v", spec, err)
+	}
+	target, err = netip.ParseAddrPort(targetStr)
+	if err != nil {
+		return "", netip.AddrPort{}, fmt.Errorf("bad -forward %q: bad target: %v", spec, err)
+	}
+	return listen, target, nil
+}
+
+// -reverse tunnel=local, e.g. 10.200.200.4:8080=127.0.0.1:8080
+func parseReverseSpec(spec string) (listen netip.AddrPort, target string, err error) {
+	listenStr, target, ok := strings.Cut(spec, "=")
+	if !ok || listenStr == "" || target == "" {
+		return netip.AddrPort{}, "", fmt.Errorf("bad -reverse %q: want listen=target, e.g. 10.200.200.4:8080=127.0.0.1:8080", spec)
+	}
+	listen, err = netip.ParseAddrPort(listenStr)
+	if err != nil {
+		return netip.AddrPort{}, "", fmt.Errorf("bad -reverse %q: bad listen address: %v", spec, err)
+	}
+	if _, err := net.ResolveTCPAddr("tcp", target); err != nil {
+		return netip.AddrPort{}, "", fmt.Errorf("bad -reverse %q: bad target: %v", spec, err)
+	}
+	return listen, target, nil
+}
+
+// ---------------------------------------------------------------------------
 // Main.
 // ---------------------------------------------------------------------------
 
 func main() {
 	configPath := flag.String("config", "", "WireGuard .conf file (default ~/workspace/wg-muse-a.conf)")
 	relayAddr := flag.String("relay", "217.216.146.111:48213", "TCP address of the WG packet relay (direct public port; use 127.0.0.1:51822 for the old SSH-tunnelled mode)")
+	var extraForwards multiFlag
+	var extraReverses multiFlag
+	flag.Var(&extraForwards, "forward", "Extra outbound forward local=tunnel, e.g. -forward 127.0.0.1:18089=10.200.200.31:8080 (repeatable, added on top of the built-in 15555/18088 forwards)")
+	flag.Var(&extraReverses, "reverse", "Extra inbound reverse forward tunnel=local, e.g. -reverse 10.200.200.4:8080=127.0.0.1:8080 (repeatable, added on top of the built-in reverse <own-tunnel-IP>:22 -> 127.0.0.1:22)")
 	flag.Parse()
 	if *configPath == "" {
 		home, _ := os.UserHomeDir()
@@ -494,6 +598,31 @@ func main() {
 	// Local forwards through the tunnel.
 	go forwardTCP("127.0.0.1:15555", tnet, netip.MustParseAddrPort("10.200.200.3:5555")) // ADB (phone)
 	go forwardTCP("127.0.0.1:18088", tnet, netip.MustParseAddrPort("10.200.200.1:8088")) // WG panel
+
+	// Extra outbound forwards from -forward flags (fail fast on bad spec).
+	for _, spec := range extraForwards {
+		listen, target, err := parseForwardSpec(spec)
+		if err != nil {
+			log.Fatalf("flag: %v", err)
+		}
+		go forwardTCP(listen, tnet, target)
+	}
+
+	// Reverse forward INTO the tunnel (Muse D pattern): listen inside the
+	// netstack on our own tunnel address and proxy to the host sshd, so a
+	// tunnel peer can SSH to <own-tunnel-IP>:22 without a kernel TUN device.
+	// The listen address uses this peer's own tunnel IP from its .conf, so
+	// the same binary works on any Muse VM (each peer gets its own IP).
+	go forwardReverse(netip.AddrPortFrom(cfg.address, 22), tnet, "127.0.0.1:22")
+
+	// Extra inbound reverse forwards from -reverse flags (fail fast on bad spec).
+	for _, spec := range extraReverses {
+		listen, target, err := parseReverseSpec(spec)
+		if err != nil {
+			log.Fatalf("flag: %v", err)
+		}
+		go forwardReverse(listen, tnet, target)
+	}
 
 	// Generic SOCKS5 gateway into the tunnel (no per-port forwards needed).
 	go serveSOCKS5("127.0.0.1:18000", tnet)

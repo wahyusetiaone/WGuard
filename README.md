@@ -5,7 +5,17 @@ di atas TCP, untuk VPS yang UDP-nya diblokir total dan tidak bisa membuat
 perangkat TUN.
 
 Dibangun dan diuji di VPS Muse pertama (Cloud A): peer `10.200.200.4`,
-handshake jalan, panel WireGuard kebuka lewat terowongan, ADB ke HP tembus.
+handshake jalan, panel WireGuard kebuka lewat terowongan, ADB ke HP tembus,
+SSH masuk lewat terowongan tembus (v1.2.0).
+
+> **v1.2.0 (1 Des 2026): reverse forward + flag configurable.** `wgtcp` kini
+> bisa menerima koneksi MASUK dari tunnel: listen di dalam netstack pada IP
+> tunnel sendiri, lalu forward ke service localhost di VM. Bawaan:
+> `<IP-tunnel-sendiri>:22` → `127.0.0.1:22`, jadi tunnel peer bisa SSH ke
+> Muse ini tanpa perangkat TUN — terbukti 1 Des 2026 09:10 WIB, SSH laptop
+> → `10.200.200.4:22` masuk sebagai root. Tambah port tidak perlu rebuild
+> lagi: flag repeatable `-forward` (keluar) dan `-reverse` (masuk), lihat
+> bagian Forward configurable.
 
 > **v1.1.0 (29 Nov 2026): mode DIRECT — tanpa SSH.** `wgtcp` dial langsung
 > ke relay Cloud D di port publik `48213` (TCP). Versi lama (v1.0.0) nebeng
@@ -42,6 +52,8 @@ Muse VPS                          Cloud D (217.216.146.111)
 │    15555 → HP :5555  │          │ wg0 peers:                        │
 │    18088 → panel     │          │  .2 MikroTik  .3 HP  .4 Muse-A…  │
 │    18000 → SOCKS5    │          │                                   │
+│  - reverse masuk:    │          │                                   │
+│    :22 → sshd lokal  │          │                                   │
 └──────────────────────┘          └───────────────────────────────────┘
 ```
 
@@ -112,6 +124,7 @@ Forward lokal yang disediakan wgtcp:
 | `127.0.0.1:18088` | `10.200.200.1:8088` | Panel WireGuard |
 | `127.0.0.1:18080/status` | — | Status WG (tanpa private key) |
 | `127.0.0.1:18000` | alamat apa pun di `10.200.200.0/24` | SOCKS5 gateway (lihat bawah) |
+| `<IP-tunnel-sendiri>:22` | `127.0.0.1:22` | Reverse forward (v1.2.0): SSH masuk ke Muse ini |
 
 ## SOCKS5 gateway (tanpa forward per port)
 
@@ -143,6 +156,64 @@ tidak ada klien DNS di netstack, dan nama publik memang tidak lewat
 tunnel), hanya TCP CONNECT, tanpa autentikasi (hanya listen di
 localhost, sama seperti forward lainnya).
 
+## Forward configurable (v1.2.0)
+
+Ada dua arah forward di `wgtcp`, dan sejak v1.2.0 keduanya bisa ditambah
+lewat flag repeatable — tanpa rebuild, cukup restart `wgtcp` dengan flag
+baru. Flag bersifat **tambahan** di atas default bawaan, bukan pengganti.
+Format salah ditolak saat start dengan pesan jelas (fail fast).
+
+```bash
+# Keluar (outbound): listen di localhost VM, dial ke tunnel.
+# Contoh: port lokal 18089 -> service di 10.200.200.31:8080
+-forward 127.0.0.1:18089=10.200.200.31:8080
+
+# Masuk (inbound / reverse): listen di dalam netstack pada IP tunnel
+# sendiri, forward ke service localhost di VM.
+# Contoh: 10.200.200.4:8080 -> service lokal di 127.0.0.1:8080
+-reverse 10.200.200.4:8080=127.0.0.1:8080
+```
+
+Default bawaan (selalu aktif, tanpa flag):
+
+| Arah | Forward | Keterangan |
+|---|---|---|
+| Keluar | `127.0.0.1:15555` → `10.200.200.3:5555` | ADB HP |
+| Keluar | `127.0.0.1:18088` → `10.200.200.1:8088` | Panel WireGuard |
+| Masuk | `<IP-tunnel-sendiri>:22` → `127.0.0.1:22` | SSH masuk ke Muse ini |
+| — | `127.0.0.1:18000` | SOCKS5 gateway (lihat atas) |
+
+### Reverse forward: kenapa harus di netstack
+
+v1.1.0 hanya punya arah keluar (`forwardTCP`): listen di localhost, dial
+ke tunnel. Arah masuk tidak bisa begitu saja, karena VM Muse tidak punya
+perangkat TUN kernel — tidak ada interface `10.200.200.x` di kernel yang
+bisa di-listen.
+
+`forwardReverse` (pola dari Muse D, peer `10.200.200.31`) menyelesaikannya
+di userspace: `tnet.ListenTCPAddrPort()` listen **di dalam netstack**
+(gVisor) pada IP tunnel sendiri, lalu tiap koneksi di-proxy ke
+`127.0.0.1:<port>` di loopback host, byte disalin dua arah. Paket inbound
+tidak pernah menyentuh kernel sebagai `10.200.200.x` — diterima di
+userspace lalu diteruskan ke localhost. Contoh yang sudah terbukti jalan:
+game server Muse D di `10.200.200.31:18082` → `127.0.0.1:18082`.
+
+Percobaan pendekatan lain (30 Nov–1 Des 2026, stack TUN di dalam user
+namespace `unshare -Urn` + sshd di dalam namespace) menunjukkan ping
+masuk tapi SYN TCP ke `:22` tidak pernah sampai ke sshd — jadi pendekatan
+namespace ditinggalkan, netstack yang dipakai.
+
+**Bukti v1.2.0:** 1 Des 2026 09:10 WIB, SSH dari laptop
+(`ssh root@10.200.200.4`) masuk sebagai root via reverse forward `:22`.
+Sebelumnya diuji dua jalur: via SOCKS (`nc` ke `10.200.200.4:22` mengembalikan
+banner `SSH-2.0-OpenSSH_9.6p1`) dan dari Cloud D
+(`/dev/tcp/10.200.200.4/22` CONNECT-OK + banner yang sama).
+
+Catatan: reverse forward listen pada IP tunnel **milik peer ini sendiri**
+(diambil dari `Address` di `.conf`), jadi binary yang sama bekerja di Muse
+mana pun — tiap peer otomatis dapat IP-nya sendiri. Jangan pakai IP peer
+lain di `-reverse`: paketnya tidak akan pernah sampai ke VM ini.
+
 ## Watchdog (cron 5 menit, di VPS Muse)
 
 Supervise script sudah ikut terpasang (`~/wg-tcp/supervise.sh`). Supaya
@@ -156,6 +227,52 @@ tunnel hidup lagi sesudah VM diganti / proses mati, pasang cron interval
   restart/kegagalan, diam (jangan kirim apa-apa). Bila ada komponen yang
   di-restart atau gagal start, kirim pesan singkat ke chat utama
   (komponen apa, jam berapa, apakah sekarang sudah hidup lagi).
+
+## Recovery pasca-replace VM
+
+VM Muse diganti berkali-kali (container baru, semua isi `/root` dan `/etc`
+hilang, yang selamat hanya file di `/home`). WGuard dirancang supaya
+hidup lagi sendiri sesudah replace:
+
+**Otomatis — tidak perlu diapa-apakan:**
+
+- Semua yang dibutuhkan `wgtcp` untuk start ada di `~/workspace`
+  (persisten): binary `wgtcp` (statis, tanpa dependensi sistem),
+  `supervise.sh`, dan `wg-muse-a.conf` (private key). Tidak ada dependensi
+  di `/root` atau `/etc`.
+- Cron `wg-tunnel-watchdog` (tiap 5 menit, dikelola runtime, bukan
+  crontab sistem) menjalankan `supervise.sh`, yang memeriksa healthz dan
+  menyalakan ulang `wgtcp` bila mati. Jadi tunnel pulih sendiri dalam
+  hitungan menit sesudah VM diganti.
+- Reverse forward ikut hidup bersama `wgtcp` — listener `:22` (dan
+  flag `-reverse` lain) adalah bagian dari proses `wgtcp` sendiri, bukan
+  service terpisah. Begitu tunnel handshake lagi, port reverse terbuka
+  lagi tanpa langkah tambahan.
+- `forwardReverse` tidak bergantung pada sshd yang sudah jalan saat
+  `wgtcp` start: listener dibuka di netstack terlepas dari sshd, dan
+  tiap koneksi masuk baru dial ke `127.0.0.1:22` secara terpisah. Kalau
+  sshd telat naik, koneksi saat itu gagal tapi koneksi berikutnya tetap
+  bisa masuk tanpa restart `wgtcp`.
+- sshd host dipulihkan cron `reverse-tunnel-5222-watchdog` (tiap 5
+  menit): install ulang `openssh-server` bila paket hilang, start sshd,
+  salin `/root/.ssh/authorized_keys` dari salinan persisten di
+  `/home/hatch/.ssh/authorized_keys`, dan pastikan `sshd_config` berisi
+  `PasswordAuthentication no` + `AuthorizedKeysFile` kedua path.
+
+**Manual / yang perlu diketahui:**
+
+- **Host key berubah tiap replace.** `/etc/ssh/ssh_host_*` dibuat ulang
+  saat VM diganti, jadi fingerprint SSH berubah — SSH pertama sesudah
+  replace akan minta accept-new. Itu normal; cocokkan fingerprint yang
+  tampil dengan yang dicatat, lalu terima. (Usulan: backup host key ke
+  `~/workspace` supaya fingerprint stabil — belum diterapkan.)
+- Pesan `System is booting up. Unprivileged users are not permitted to
+  log in yet` (file `/run/nologin` yang tertinggal sesudah boot) bisa
+  muncul saat login — untuk root tidak menghalangi masuk.
+- Bila tunnel tidak pulih sendiri dalam ~10 menit sesudah replace, cek
+  `~/wg-tcp/logs/supervise.log` dan `curl -s
+  http://127.0.0.1:18080/status` — bila `last_handshake_time_sec` tetap
+  0, cek relay Cloud D (`systemctl status wg-tcp-relay.service`).
 
 ## Relay Cloud D (SUDAH terpasang — hanya bila perlu pasang ulang)
 

@@ -1,14 +1,15 @@
 #!/bin/bash
 # install.sh — install WGuard (WG-over-TCP client) on a Muse VPS.
-# v1.1.0: DIRECT mode — no SSH needed. wgtcp dials the Cloud D relay
-# directly over TCP (public port 48213).
+# v1.2.0: DIRECT mode + reverse forward. wgtcp dials the Cloud D relay
+# directly over TCP (public port 48213), and listens inside the netstack
+# for inbound tunnel connections (default <own-tunnel-IP>:22 -> sshd).
 #
 # Usage:
 #   ./install.sh [--config /path/to/wg-muse.conf] [--dir /path/to/install]
 #
 # Env overrides:
 #   WG_RELAY       TCP address of the relay (default 217.216.146.111:48213)
-#   WG_RELEASE_URL Prebuilt wgtcp binary URL (default: v1.1.0 release asset)
+#   WG_RELEASE_URL Prebuilt wgtcp binary URL (default: v1.2.0 release asset)
 #   GO_VERSION     Go version used when building from source (default 1.27.4)
 #
 # Prerequisites (must be done BEFORE running this):
@@ -23,7 +24,7 @@ set -eu
 DIR="$(cd "$(dirname "$0")" && pwd)"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/wg-tcp}"
 WG_RELAY="${WG_RELAY:-217.216.146.111:48213}"
-WG_RELEASE_URL="${WG_RELEASE_URL:-https://github.com/wahyusetiaone/WGuard/releases/download/v1.1.0/wgtcp}"
+WG_RELEASE_URL="${WG_RELEASE_URL:-https://github.com/wahyusetiaone/WGuard/releases/download/v1.2.0/wgtcp}"
 GO_VERSION="${GO_VERSION:-1.27.4}"
 CONFIG_SRC=""
 
@@ -35,7 +36,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-echo "== WGuard installer (v1.1.0, direct) =="
+echo "== WGuard installer (v1.2.0, direct) =="
 echo "install dir : $INSTALL_DIR"
 echo "relay       : $WG_RELAY"
 
@@ -148,6 +149,7 @@ if [ -n "$ok" ]; then
     echo "  ADB to the phone : 127.0.0.1:15555 -> 10.200.200.3:5555"
     echo "  WG panel         : 127.0.0.1:18088 -> 10.200.200.1:8088"
     echo "  Status           : http://127.0.0.1:18080/status"
+    echo "  Reverse SSH in   : <IP-tunnel-sendiri>:22 -> 127.0.0.1:22 (v1.2.0)"
     echo ""
     echo "Next: set up the 5-minute watchdog (see README.md, section 'Watchdog')."
     echo "Then test: curl -s http://127.0.0.1:18088/ (expect HTTP 302, WG login page)."
