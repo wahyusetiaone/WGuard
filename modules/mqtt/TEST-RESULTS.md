@@ -37,3 +37,15 @@ HANYA untuk tes lokal). Crontab asli TIDAK disentuh
   (auto, bisa dimatikan `WGUARD_MQTT_SOCKS=0`); install.sh ikut install PySocks.
 - Teruji di Muse A (muse-a, 10.200.200.4): konek via SOCKS, pesan tes dari
   Cloud D sampai inbox 0,6 ms, status retained `online`.
+
+## Tugas jawab-inbox (1 Des 2026, Muse A live)
+- File `publish-reply.py` + `cron-jawab-inbox.md` ditambahkan ke modul;
+  install.sh memasang keduanya dan WAJIB-kan tugas runtime cron
+  (id `wguard-mqtt-jawab-inbox`, interval 2 menit) — shell tidak bisa
+  membuat runtime cron, jadi Muse yang install harus membuatnya sendiri
+  dari file definisi itu.
+- Teruji live di Muse A: cron tiap 2 menit menjawab "halo" + pertanyaan
+  cuaca Wahyu; balasan tampil sebagai bubble Muse di panel.
+  Bug saat pasang: publisher pertama gagal konfirmasi karena paho butuh
+  `loop_start()` untuk PUBACK QoS 1 (pesan tetap sampai, konfirmasi yang
+  gagal) — diperbaiki dengan loop_start/loop_stop.

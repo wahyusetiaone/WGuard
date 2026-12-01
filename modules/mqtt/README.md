@@ -85,6 +85,39 @@ password lagi) atau langsung
 `bash ~/workspace/wguard-mqtt/supervise.sh`; cron 5 menit ikut
 terpasang lagi oleh `install.sh`.
 
+## Menjawab inbox (tugas wg-mqtt, interval 2 menit)
+
+Pesan yang sampai inbox belum berarti dijawab. Supaya Muse ini
+membalas pesan panel, `install.sh` memasang — sama wajibnya seperti
+supervise:
+
+- `~/workspace/wguard-mqtt/publish-reply.py` — pengirim balasan:
+  baca satu file JSON payload, kirim ke `wguard-mqtt/<id>/out`
+  (QoS 1) via SOCKS5 wgtcp, kredensial dari `mqtt-cred.json`.
+  Identitas dibaca dari `~/workspace/wguard-mqtt/muse-id`
+  (ditulis `install.sh`), bukan default muse-a.
+- `~/workspace/wguard-mqtt/cron-jawab-inbox.md` — definisi tugas
+  jawab-inbox: id `wguard-mqtt-jawab-inbox`, interval 2 menit,
+  timeout 600 detik, berisi instruksi lengkap (scan inbox, jawab,
+  kirim via `publish-reply.py`, tandai `.done`, diam kalau kosong).
+
+**Perhatian — satu langkah yang tidak bisa dilakukan shell:**
+`install.sh` tidak bisa membuat runtime cron. Jadi Muse yang
+menjalankan install **WAJIB** membuat tugas itu sendiri, sekali saja,
+dari `cron-jawab-inbox.md` (id + jadwal + body sudah tertulis di
+file itu). `install.sh` memeriksa apakah tugasnya sudah ada
+(file definisi cron di `~/workspace/cron.d/`) dan mencetak
+peringatan `WAJIB` bila belum. Tanpa tugas ini, pesan panel hanya
+sampai inbox dan tidak pernah dijawab.
+
+Cara kerja tugasnya: tiap 2 menit scan `inbox/*.json` yang belum
+punya pasangan `.done`; jawab sebagai Muse (bahasa Indonesia santai,
+singkat); kalau pesan minta pekerjaan, kerjakan dulu baru balas
+hasilnya; kirim balasan via `publish-reply.py`; tandai `.done`
+supaya tidak dijawab dua kali; kalau tidak ada pesan baru, selesai
+diam-diam tanpa laporan ke chat. Kalau publish gagal, jangan tandai
+`.done` (dicoba lagi run berikutnya).
+
 ## Cara kerja
 
 - Client subscribe `wguard-mqtt/<id>/in` (QoS 1) + `wguard-mqtt/broadcast/in`.
@@ -95,8 +128,8 @@ terpasang lagi oleh `install.sh`.
 - `hook-check-inbox.py` (cron tiap menit) cek inbox; ada surat baru ->
   tulis file `TRIGGER` dan print `wake`; kosong -> `silent`.
   Hook ini polling ringan, bukan live stream: pesan panel -> inbox
-  <1 dtk via MQTT, inbox -> Muse bangun sampai ~1 menit (interval
-  cron hook) + waktu kerja Muse sendiri.
+  <1 dtk via MQTT, inbox -> jawaban Muse sampai ~2 menit (interval
+  tugas jawab-inbox) + waktu kerja Muse sendiri.
 
 ## Verifikasi
 
@@ -114,6 +147,8 @@ Lalu kirim pesan tes dari panel ke Muse ini, cek `ls ~/workspace/wguard-mqtt/inb
 |---|---|
 | `muse-mqtt-client.py` | Daemon client MQTT (QoS 1, last-will, heartbeat 25 dtk, inbox atomik, auto-reconnect). |
 | `hook-check-inbox.py` | Hook ringan: `wake` hanya bila ada surat baru, `silent` bila kosong. |
+| `publish-reply.py` | Pengirim balasan ke `.../out` via SOCKS5 (dipakai tugas jawab-inbox). |
+| `cron-jawab-inbox.md` | Definisi tugas jawab-inbox (id `wguard-mqtt-jawab-inbox`, interval 2 menit, `{MUSE_ID}` diganti saat install). |
 | `install.sh` | Installer modul + pendaftar supervise/keep-alive (identitas dari `wg-muse.conf`). |
 | `muse-ids.conf` | Tabel IP tunnel -> id Muse. |
 | `README.md` | File ini. |

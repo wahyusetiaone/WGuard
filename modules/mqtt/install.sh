@@ -54,6 +54,14 @@
 #   minta password lagi) atau langsung `bash ~/workspace/wguard-mqtt/supervise.sh`;
 #   cron 5 menit ikut terpasang lagi oleh install.sh.
 #
+# TUGAS JAWAB-INBOX (wg-mqtt, interval 2 menit) — WAJIB saat install:
+#   install.sh memasang publish-reply.py + cron-jawab-inbox.md
+#   (definisi tugas, id sudah diganti id Muse ini) ke $BASE.
+#   Shell TIDAK BISA membuat runtime cron — Muse yang menjalankan
+#   install WAJIB membuat tugas itu sendiri sekali saja dari file
+#   tersebut (id wguard-mqtt-jawab-inbox, interval 2 menit).
+#   Tanpa tugas itu, pesan panel hanya sampai inbox, tidak pernah dijawab.
+#
 # Env yang dihormati (opsional):
 #   MQTT_PASS, MUSE_ID (override darurat), WGUARD_MQTT_HOST (default
 #   10.200.200.1), WGUARD_MQTT_PORT (default 1883),
@@ -136,8 +144,12 @@ echo "Identitas Muse ini: $MUSE_ID (IP $MY_IP)"
 
 # ---------- 3. Install kode ----------
 mkdir -p "$BASE/inbox" "$BASE/logs"
-cp "$SCRIPT_DIR/muse-mqtt-client.py" "$SCRIPT_DIR/hook-check-inbox.py" "$BASE/"
-chmod +x "$BASE/muse-mqtt-client.py" "$BASE/hook-check-inbox.py"
+cp "$SCRIPT_DIR/muse-mqtt-client.py" "$SCRIPT_DIR/hook-check-inbox.py" "$SCRIPT_DIR/publish-reply.py" "$BASE/"
+chmod +x "$BASE/muse-mqtt-client.py" "$BASE/hook-check-inbox.py" "$BASE/publish-reply.py"
+# Identitas untuk publish-reply.py + definisi tugas jawab-inbox (id diganti)
+printf '%s' "$MUSE_ID" > "$BASE/muse-id"
+sed "s/{MUSE_ID}/$MUSE_ID/g" "$SCRIPT_DIR/cron-jawab-inbox.md" > "$BASE/cron-jawab-inbox.md"
+echo "tugas jawab-inbox: $BASE/cron-jawab-inbox.md (id wguard-mqtt-jawab-inbox, interval 2 menit)"
 
 echo "== [$MUSE_ID] install paho-mqtt =="
 python3 -c "import paho.mqtt.client" 2>/dev/null || pip3 install --break-system-packages paho-mqtt 2>/dev/null || pip3 install paho-mqtt
@@ -203,6 +215,23 @@ else
     (crontab -l 2>/dev/null | grep -v "wguard-mqtt/supervise.sh" | grep -v "wguard-mqtt/hook-check-inbox.py" || true
      echo "*/5 * * * * $BASE/supervise.sh >/dev/null 2>&1"
      echo "* * * * * python3 $BASE/hook-check-inbox.py >> $BASE/hook.log 2>&1") | crontab -
+fi
+
+# ---------- 6b. Tugas jawab-inbox (WAJIB — seperti supervise) ----------
+# Shell tidak bisa membuat runtime cron; Muse yang menjalankan install
+# ini WAJIB membuat tugas wguard-mqtt-jawab-inbox (interval 2 menit)
+# dari $BASE/cron-jawab-inbox.md, sekali saja. Tanpa itu pesan panel
+# hanya sampai inbox, tidak pernah dijawab. Cek apakah sudah ada:
+if ls "$HOME"/workspace/cron.d/minutely/wguard-mqtt-jawab-inbox__interval@2m.md >/dev/null 2>&1; then
+    echo "tugas jawab-inbox SUDAH ADA (wguard-mqtt-jawab-inbox, interval 2 menit)."
+else
+    echo ""
+    echo "WAJIB — TUGAS JAWAB-INBOX BELUM ADA:"
+    echo "Buat runtime cron dari $BASE/cron-jawab-inbox.md sekarang:"
+    echo "  id: wguard-mqtt-jawab-inbox | interval: 2 menit | timeout: 600 dtk"
+    echo "  judul: WGuard-MQTT — jawab inbox $MUSE_ID"
+    echo "  body: isi file tersebut (sudah berisi id Muse ini)."
+    echo "Tanpa tugas ini, Muse ini TIDAK menjawab pesan panel."
 fi
 
 # ---------- 7. Start (hanya bila ada kredensial) ----------
