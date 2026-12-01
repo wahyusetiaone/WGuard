@@ -67,10 +67,12 @@ HANYA untuk tes lokal). Crontab asli TIDAK disentuh
   milik runtime dan ikut pulih bersama runtime.
 - `cron-jawab-inbox.md` + `hook-check-inbox.py` (mekanisme TRIGGER lama)
   dihapus dari modul; cron jawab-inbox 2 menit dihapus setelah hook aktif.
-- Uji live di Muse A (menyusul setelah hook dibuat): dry_run hook
-  (silent saat inbox kosong, wake saat ada pesan tes), hook aktif +
-  cron dihapus, pesan tes dari panel dijawab via hook (bubble Muse
-  tampil di panel).
+- Uji live di Muse A 1 Des ~20:13–20:15 WIB: dry_run hook (silent
+  saat inbox kosong, wake saat ada pesan tes), hook aktif + cron 2 menit
+  dihapus, lalu 3 pesan panel asli dijawab SEMUA via hook (log hook:
+  wake + worker jalan tiap pesan): "Muse" (20:13:58), "Lagi apa?"
+  (20:14:31), "Apa aja saran mu?" (20:15:05) — jawaban tampil sebagai
+  bubble Muse di panel, `.done` tercatat. Hook TERBUKTI live.
 
 ## Supervise disatukan + flag install (1 Des 2026, Muse A live)
 - Masalah: VM ke-recycle ~18:30, client MQTT mati sejak ~17:35; supervise
