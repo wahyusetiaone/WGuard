@@ -15,14 +15,13 @@
 #   dipakai tunnel WGuard), lalu memetakannya ke id lewat muse-ids.conf
 #   di sebelah script ini. TIDAK ada MUSE_ID manual di prompt.
 #   Urutan pencarian wg-muse.conf:
-#     ./wg-muse.conf, ~/workspace/wg-muse.conf,
-#     ~/workspace/wg-muse-*.conf, ~/wg-muse.conf
+#     ./wg-muse.conf, ~/wg-muse.conf, ~/wg-muse-*.conf
 #   IP yang tidak ada di muse-ids.conf = GAGAL, tidak install setengah
 #   jalan. Pengecualian darurat: MUSE_ID=<id> di environment (validasi
 #   tetap muse-a..e).
 #
 # PASSWORD — Muse yang bertanya, bukan prompt yang menempelkannya:
-#   - Kalau ~/workspace/wguard-mqtt/mqtt-cred.json sudah ada, pakai itu.
+#   - Kalau ~/wguard-mqtt/mqtt-cred.json sudah ada, pakai itu.
 #   - Kalau MQTT_PASS di-set di environment SAAT install di chat Muse itu
 #     sendiri, simpan sekali ke mqtt-cred.json (600) lalu unset.
 #   - Kalau tidak ada keduanya, install kode TETAP selesai (exit 0) tapi
@@ -31,17 +30,17 @@
 #     supervise.sh juga menolak start tanpa file kredensial, jadi tidak
 #     ada crash-loop reconnect.
 #
-# Pola WGuard: file tinggal di ~/workspace/wguard-mqtt (persisten saat VM
+# Pola WGuard: file tinggal di ~/wguard-mqtt (persisten saat VM
 # di-recycle), jalan via supervise.sh + cron 5 menit — BUKAN systemd.
 #
 # KEEP-ALIVE (blok MQTT di dalam supervise WGuard — SATU supervise):
-#   Supervise WGuard (~/workspace/wg-userspace/supervise.sh) adalah
+#   Supervise WGuard (~/wg-userspace/supervise.sh) adalah
 #   SATU-SATUNYA tempat logika self-heal — blok MQTT disisipkan ke
 #   dalamnya oleh install.sh (mqtt-splice-supervise.py, idempotent,
 #   di antara marker # BEGIN/END WGUARD-MQTT). TIDAK ADA lagi
 #   supervise.sh MQTT sendiri dan TIDAK ADA cron watchdog MQTT sendiri.
 #   install.sh menulis "true" ke
-#   ~/workspace/wguard-mqtt/.supervise-enabled saat install awal —
+#   ~/wguard-mqtt/.supervise-enabled saat install awal —
 #   tanpa flag itu blok MQTT diam (client tidak dicek).
 #   Tiap dipanggil (cron runtime wg-tunnel-watchdog 5 menit, saat
 #   install, dan setelah VM diganti) blok MQTT memeriksa, berurutan:
@@ -98,20 +97,20 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-BASE="$HOME/workspace/wguard-mqtt"
+BASE="$HOME/wguard-mqtt"
 IDS_FILE="$SCRIPT_DIR/muse-ids.conf"
 MQTT_HOST="${WGUARD_MQTT_HOST:-10.200.200.1}"
 MQTT_PORT="${WGUARD_MQTT_PORT:-1883}"
 
 # ---------- 1. Cari wg-muse.conf + baca Address (SEBELUM install apa pun) ----------
 CONF_FILE=""
-for cand in "./wg-muse.conf" "$HOME/workspace/wg-muse.conf" "$HOME/wg-muse.conf"; do
+for cand in "./wg-muse.conf" "$HOME/wg-muse.conf"; do
     if [ -f "$cand" ] && grep -qi '^Address' "$cand" 2>/dev/null; then
         CONF_FILE="$cand"; break
     fi
 done
 if [ -z "$CONF_FILE" ]; then
-    for cand in "$HOME"/workspace/wg-muse-*.conf; do
+    for cand in "$HOME"/wg-muse-*.conf; do
         [ -f "$cand" ] || continue
         if grep -qi '^Address' "$cand" 2>/dev/null; then
             CONF_FILE="$cand"; break
@@ -161,7 +160,7 @@ fi
 
 if [ -z "$MUSE_ID_RESOLVED" ]; then
     if [ -z "$CONF_FILE" ]; then
-        echo "GAGAL: wg-muse.conf tidak ditemukan di ./wg-muse.conf, ~/workspace/wg-muse.conf, ~/workspace/wg-muse-*.conf, atau ~/wg-muse.conf."
+        echo "GAGAL: wg-muse.conf tidak ditemukan di ./wg-muse.conf, ~/wg-muse.conf, atau ~/wg-muse-*.conf."
     else
         echo "GAGAL: IP $MY_IP (dari $CONF_FILE) tidak ada di muse-ids.conf — Muse baru? Tambahkan dulu baris '$MY_IP muse-x' ke muse-ids.conf di repo."
     fi
@@ -215,12 +214,12 @@ else
 fi
 
 # ---------- 5. Splice blok MQTT ke supervise WGuard (SATU supervise) ----------
-# Supervise WGuard (~/workspace/wg-userspace/supervise.sh) adalah
+# Supervise WGuard (~/wg-userspace/supervise.sh) adalah
 # SATU-SATUNYA supervise — blok MQTT disisipkan ke dalamnya, bukan
 # file supervise sendiri. WGuard wajib sudah terpasang (file
 # supervise-nya harus ada); kalau tidak ada, install GAGAL bersih —
 # modul MQTT tidak bisa jalan tanpa WGuard.
-WG_SUPERVISE="$HOME/workspace/wg-userspace/supervise.sh"
+WG_SUPERVISE="$HOME/wg-userspace/supervise.sh"
 if [ ! -f "$WG_SUPERVISE" ]; then
     echo "GAGAL: supervise WGuard tidak ditemukan di $WG_SUPERVISE."
     echo "Pasang WGuard dulu (jalankan install.sh WGuard), lalu jalankan"
@@ -244,7 +243,7 @@ echo ""
 echo "WAJIB — PEMICU wg-tunnel-watchdog:"
 echo "Pastikan runtime cron ini sudah ada (cek daftar cron dulu):"
 echo "  id: wg-tunnel-watchdog | interval: 5 menit"
-echo "  tugas: jalankan ~/workspace/wg-userspace/supervise.sh"
+echo "  tugas: jalankan ~/wg-userspace/supervise.sh"
 echo "Tanpa tugas ini, supervise tidak terpanggil setelah VM diganti."
 
 # ---------- 6b. Hook jawab-inbox (WAJIB — seperti supervise) ----------
@@ -274,7 +273,7 @@ if [ "$NO_CRED" = "1" ]; then
     exit 0
 fi
 
-bash "$HOME/workspace/wg-userspace/supervise.sh"
+bash "$HOME/wg-userspace/supervise.sh"
 sleep 3
 pgrep -af "$BASE/muse-mqtt-client.py" || { echo "client GAGAL start — lihat $BASE/client.log"; tail -n 30 "$BASE/client.log"; exit 1; }
 tail -n 10 "$BASE/client.log"

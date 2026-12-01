@@ -108,7 +108,7 @@ HANYA untuk tes lokal). Crontab asli TIDAK disentuh
   sudah on client mqtt nya cek hidup ngak, kalo ngak baru di hidupin".
 - Perubahan: blok MQTT (`mqtt-supervise-block.sh`, fungsi
   `supervise_mqtt()`) disisipkan ke supervise WGuard
-  (`~/workspace/wg-userspace/supervise.sh`) via `mqtt-splice-supervise.py`
+  (`~/wg-userspace/supervise.sh`) via `mqtt-splice-supervise.py`
   (idempotent, marker `# BEGIN/END WGUARD-MQTT`); install.sh tidak lagi
   membuat `supervise.sh` MQTT sendiri (heredoc dihapus, diganti splice +
   hard check WGuard terpasang) dan tidak lagi menulis baris crontab
@@ -141,3 +141,59 @@ HANYA untuk tes lokal). Crontab asli TIDAK disentuh
   terakhir semua sukses tanpa skip; hook poll 30 dtk tanpa gap). Yang
   mati tiap recycle itu proses di dalam VM (client, pip, daemon cron) —
   makanya supervise ada.
+
+## Pindah install ke home (1 Des 2026, Muse A live)
+- Perintah Wahyu: "di readme kita kasih ketentuan bahwa wguard di install
+  di home ya bukan di workspace. Di kamu juga pindah jangan di workspace
+  jadi semua muse pathnya sama."
+- Yang dipindah: `~/workspace/wg-userspace` -> `~/wg-userspace`,
+  `~/workspace/wguard-mqtt` -> `~/wguard-mqtt`,
+  `~/workspace/wg-muse-a.conf` -> `~/wg-muse-a.conf`,
+  `~/workspace/ssh-keys/` -> `~/ssh-keys/`. Semua referensi path di modul
+  (install.sh, README, hook script/md, blok supervise, splice, client,
+  publish-reply), cron `wg-tunnel-watchdog`, dan definisi hook ikut
+  dipindah. `install.sh` tidak lagi mencari `wg-muse.conf` di workspace.
+- Dua bug ketemu saat pindah, keduanya diperbaiki sebelum watchdog jalan:
+  (1) blok supervise menurunkan `hooks_dir` dari `$MQTT_BASE` dengan
+  `dirname` dua kali — benar saat path 3 tingkat (`workspace/wguard-mqtt`)
+  tapi salah setelah path memendek (`wguard-mqtt` -> `/home/hooks`),
+  supervise sempat FAILED "definisi hook tidak ada"; diperbaiki jadi
+  `$(dirname "$MQTT_BASE")/hooks/scripts`. (2) `mqtt-splice-supervise.py`
+  menggandakan komentar header tiap splice ulang (4 copy di file live)
+  karena kondisi mundurnya salah (`"\n" not in ...` selalu False untuk
+  komentar banyak baris); diperbaiki jadi jalan mundur melewati blok
+  baris `#` yang bersambung — sekarang tepat 1 copy, 1 blok BEGIN.
+- Teruji live: tunnel sempat mati sebentar saat pindah, supervise baru
+  menyalakan ulang wgtcp + client (pid 9072, connected as muse-a),
+  status OK, hook dry_run silent. Cron watchdog berikutnya jalan dengan
+  path baru tanpa laporan.
+
+## Desain satu worker (1 Des 2026, Muse A live)
+- Permintaan Wahyu: pesan beruntun ("halo", "buatkan saya landing page",
+  "untuk usahaku", "namanya yuka", "bidang usaha it") + susulan 1 menit
+  kemudian ("warnanya biru laut ya untuk landing pagenya") harus
+  dikerjakan 1 worker yang sama, dalam konteks yang sama.
+- Perubahan: worker menulis heartbeat `~/wguard-mqtt/.worker-active`
+  (langkah 0 prompt, disentuh tiap langkah + tiap cek inbox, dihapus
+  saat selesai); script hook menahan wake kalau heartbeat segar <60 dtk
+  (silent + log "pesan baru diserahkan ke worker aktif"); worker
+  menunggu susulan (wait-loop ~10 dtk) sampai 3 menit sejak pesan
+  terakhir (total giliran <~8 menit), lalu hapus heartbeat dan selesai.
+- Uji live di Muse A 1 Des ~20:59–21:13 WIB (pesan tes `[TES]` ditulis
+  langsung ke inbox, format sama seperti client): burst 5 pesan
+  (20:59:23–20:59:34) -> SATU wake (20:59:28), 1 worker klaim + jawab
+  semua (`.done` semua); susulan t=60 dtk (21:00:23) -> hook menahan
+  wake 2x (log 21:00:28 + 21:00:58 "worker aktif, susulan diserahkan
+  ke worker"), worker yang sama klaim + jawab; susulan t=300 dtk
+  (21:04:23) -> hook menahan wake 1x lagi (21:04:28), worker yang sama
+  jawab; jadi 7 pesan dijawab 1 worker dengan 1 wake. Pesan pasca-selesai
+  (21:12:46, setelah heartbeat basi 187 dtk) -> hook WAKE baru
+  (21:12:58), worker baru jawab (`.done` 21:13:33). Desain TERBUKTI.
+- Temuan: siklus wait-loop agen di lapangan lebih lambat dari ~10 dtk
+  (sentuhan heartbeat terakhir worker pertama 21:09:28, padahal pesan
+  terakhir ditangani ~21:05 — giliran jalan ~10 menit, melewati batas
+  ~8 menit di prompt). Worker juga berhenti menyentuh heartbeat tanpa
+  menghapus filenya — hook tetap pulih karena heartbeat basi >60 dtk
+  (wake baru 21:12:58). Yang belum dibuat: worker menulis tenggat jam
+  dinding di file + hook berhenti menahan wake kalau worker aktif sudah
+  >10 menit.

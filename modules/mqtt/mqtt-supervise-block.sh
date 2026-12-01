@@ -1,6 +1,6 @@
 # --- WGuard-MQTT (modul opsional, dikelola modules/mqtt/install.sh) ---
 # Blok ini disisipkan install.sh modul MQTT ke supervise.sh WGuard
-# (~/workspace/wg-userspace/supervise.sh) di antara marker BEGIN/END
+# (~/wg-userspace/supervise.sh) di antara marker BEGIN/END
 # di bawah — splice idempotent, JANGAN edit manual di file tujuan.
 # Rantai: tunnel (blok wgtcp di atas) HARUS sudah up dulu; blok ini
 # hanya jalan bila tunnel up DAN modul MQTT terdaftar (flag true).
@@ -11,7 +11,7 @@
 # Status ditulis ke $MQTT_BASE/.supervise-status (OK / REPAIRED /
 # WAITING / FAILED / OFF) — dibaca cron wg-tunnel-watchdog untuk laporan.
 # BEGIN WGUARD-MQTT
-MQTT_BASE="/home/hatch/workspace/wguard-mqtt"
+MQTT_BASE="/home/hatch/wguard-mqtt"
 supervise_mqtt() {
     local flag="$MQTT_BASE/.supervise-enabled"
     local status_file="$MQTT_BASE/.supervise-status"
@@ -64,7 +64,8 @@ supervise_mqtt() {
         fi
     fi
     # 4. hook jawab-inbox — pastikan script polling-nya tetap ada.
-    local hooks_dir="$(dirname "$(dirname "$MQTT_BASE")")/hooks/scripts"
+    # hooks tinggal di home, sejajar $MQTT_BASE (bukan di dalam workspace).
+    local hooks_dir="$(dirname "$MQTT_BASE")/hooks/scripts"
     local hook_src="$MQTT_BASE/hook-jawab-inbox.sh"
     local hook_dst="$hooks_dir/wguard-mqtt-jawab-inbox.sh"
     if [ -f "$hook_src" ]; then

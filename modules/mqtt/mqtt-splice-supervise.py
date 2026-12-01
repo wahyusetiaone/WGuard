@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Sisipkan blok supervise MQTT (mqtt-supervise-block.sh) ke supervise.sh
-WGuard (~/workspace/wg-userspace/supervise.sh) di antara marker
+WGuard (~/wg-userspace/supervise.sh) di antara marker
 '# BEGIN WGUARD-MQTT' dan '# END WGUARD-MQTT'. Idempotent: kalau marker
 sudah ada, blok lama diganti blok baru; kalau belum ada, blok ditempel
 di akhir file. Dipakai modules/mqtt/install.sh.
@@ -23,12 +23,16 @@ def main():
         target = f.read()
     if BEGIN in target and END in target:
         start = target.index(BEGIN)
-        # Mundur ke awal baris marker (termasuk komentar header di atasnya:
-        # blok dimulai dari baris "# --- WGuard-MQTT" bila ada).
-        head = target[:start]
-        marker_line_start = head.rfind("# --- WGuard-MQTT")
-        if marker_line_start != -1 and "\n" not in head[marker_line_start:]:
-            start = marker_line_start
+        # Mundur ke awal blok komentar header di atas BEGIN (baris-baris
+        # "#" yang bersambung tepat sebelum marker) supaya splice ulang
+        # mengganti komentar lama juga, bukan menggandakannya.
+        lines = target[:start].splitlines(keepends=True)
+        i = len(lines) - 1
+        while i >= 0 and lines[i].strip() == "":
+            i -= 1
+        while i >= 0 and lines[i].startswith("#"):
+            i -= 1
+        start = sum(len(l) for l in lines[:i + 1])
         end = target.index(END) + len(END)
         # Sertakan newline akhir baris END.
         if end < len(target) and target[end] == "\n":

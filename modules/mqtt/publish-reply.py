@@ -7,7 +7,7 @@ satu file JSON berisi payload balasan, mis. {"msg_id": "...",
 Panel menampilkan payload yang punya field "text" sebagai bubble Muse.
 
 Identitas (MUSE_ID): dari environment, lalu dari file muse-id yang
-ditulis install.sh di ~/workspace/wguard-mqtt/muse-id. Tidak ada
+ditulis install.sh di ~/wguard-mqtt/muse-id. Tidak ada
 default muse-a — Muse lain harus punya identitasnya sendiri.
 
 Koneksi ke broker tunnel HARUS lewat SOCKS5 wgtcp (127.0.0.1:18000) —
@@ -26,7 +26,7 @@ def resolve_muse_id():
     muse_id = os.environ.get("MUSE_ID", "")
     if muse_id:
         return muse_id
-    id_file = os.path.expanduser("~/workspace/wguard-mqtt/muse-id")
+    id_file = os.path.expanduser("~/wguard-mqtt/muse-id")
     try:
         with open(id_file) as f:
             muse_id = f.read().strip()
@@ -44,7 +44,7 @@ def main():
     ap.add_argument("payload_file")
     ap.add_argument("--host", default=os.environ.get("WGUARD_MQTT_HOST", "10.200.200.1"))
     ap.add_argument("--port", type=int, default=int(os.environ.get("WGUARD_MQTT_PORT", "1883")))
-    ap.add_argument("--cred", default=os.path.expanduser("~/workspace/wguard-mqtt/mqtt-cred.json"))
+    ap.add_argument("--cred", default=os.path.expanduser("~/wguard-mqtt/mqtt-cred.json"))
     ap.add_argument("--muse-id", default="")
     args = ap.parse_args()
 
