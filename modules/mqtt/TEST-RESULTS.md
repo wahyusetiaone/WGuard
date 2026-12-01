@@ -99,3 +99,45 @@ HANYA untuk tes lokal). Crontab asli TIDAK disentuh
   dicopot -> install ulang + OK. Catatan uji: `pip3 uninstall` tanpa
   `--break-system-packages` ditolak PEP 668 (diam-diam gagal) — pakai
   flag itu untuk copot.
+
+## Merge supervise: 1 supervise, 1 cron (1 Des 2026, Muse A live)
+- Perintah Wahyu: "supervise itu cukup 1 di wguard yg lama itu. Cuma
+  tambah kondisi kalo module mqtt on maka dia juga mengawasi client
+  mqtt dll" — "jadi cukup 1 cron kan intervalnya sama" + "tunnel mati
+  maka waiting dan supervise aktifin dulu baru ke mqtt; kalo tunnel
+  sudah on client mqtt nya cek hidup ngak, kalo ngak baru di hidupin".
+- Perubahan: blok MQTT (`mqtt-supervise-block.sh`, fungsi
+  `supervise_mqtt()`) disisipkan ke supervise WGuard
+  (`~/workspace/wg-userspace/supervise.sh`) via `mqtt-splice-supervise.py`
+  (idempotent, marker `# BEGIN/END WGUARD-MQTT`); install.sh tidak lagi
+  membuat `supervise.sh` MQTT sendiri (heredoc dihapus, diganti splice +
+  hard check WGuard terpasang) dan tidak lagi menulis baris crontab
+  sistem. Urutan baru: flag -> tunnel (healthz, WAITING kalau mati) ->
+  pip (apt-get update dulu — pelajaran recycle #3: apt list kosong +
+  lock dipegang apt sistem) -> kredensial -> proses client -> script
+  hook -> liveness hook. Daemon cron + crontab sistem TIDAK lagi dijaga.
+  Cron `wguard-mqtt-client-watchdog` dihapus; pemicu tunggal adalah
+  `wg-tunnel-watchdog` (interval 5 menit) yang bodinya juga membaca
+  `.supervise-status` MQTT (REPAIRED lapor singkat, FAILED + 5 baris log
+  ke chat utama). `cron-watchdog.md` dihapus dari modul.
+- Liveness hook (tambah Wahyu: "client mqtt udah on maka turunannya cek
+  hook mqtt apakah masih running kalo mati juga dia running ulang"):
+  hook itu milik runtime (bukan proses di VM) jadi supervise TIDAK BISA
+  me-restart-nya — yang dicek adalah jejaknya (entri terakhir hooks log
+  < 5 menit; definisi hook harus ada dan `enabled: true`). Kalau hook
+  mati/dinonaktifkan, status jadi FAILED supaya watchdog melapor dan
+  Muse mengaktifkannya lagi.
+- Teruji live di Muse A: (A) client di-kill -> nyala lagi pid 3076,
+  REPAIRED; (B) flag off -> OFF, client tidak disentuh; flag on lagi ->
+  OK; (C) script hook dihapus -> pulih, REPAIRED; (D) jalan normal
+  (hook polling) -> OK; (E) log hook dipalsukan tua (10 menit) ->
+  FAILED "hook tidak polling sejak 600 detik", log asli dipulihkan
+  (0 entri poll hilang) -> OK lagi.
+  Splice-replace terverifikasi (tepat 1 blok BEGIN), `bash -n` OK.
+  Bug saat splice pertama: typo `cmp -s...]` (kurung siku nyasar) di
+  blok — ketemu saat jalan live pertama, diperbaiki.
+- Catatan: runtime cron + hook TETAP jalan di intervalnya walau VM
+  di-replace ~2 jam sekali (terbukti 1 Des: watchdog 5 menit 12 run
+  terakhir semua sukses tanpa skip; hook poll 30 dtk tanpa gap). Yang
+  mati tiap recycle itu proses di dalam VM (client, pip, daemon cron) —
+  makanya supervise ada.

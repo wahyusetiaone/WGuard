@@ -61,45 +61,61 @@ GitHub seperti SSH public key — tidak bisa, password itu simetris
 (siapa pun yang baca bisa pakai), bukan public key, dan repo WGuard
 publik; (2) auto-ambil password via tunnel — tidak dipilih.
 
-## Keep-alive (wg-mqtt terdaftar di supervise)
+## Keep-alive (blok MQTT di supervise WGuard — SATU supervise, SATU cron)
 
 Client didaftarkan ke supervise pola WGuard, bukan sekadar jalan sekali
-saat install. `supervise.sh` adalah satu-satunya tempat logika self-heal:
+saat install. Supervise WGuard (`~/workspace/wg-userspace/supervise.sh`)
+adalah satu-satunya tempat logika self-heal — blok MQTT disisipkan ke
+dalamnya (di antara marker `# BEGIN/END WGUARD-MQTT`), bukan file
+supervise sendiri. TIDAK ADA lagi `supervise.sh` MQTT sendiri dan TIDAK
+ADA cron watchdog MQTT sendiri (dihapus 1 Des 2026 — perintah Wahyu:
+"cukup 1 di wguard yg lama itu", intervalnya sama, 5 menit).
 
 - `install.sh` mendaftarkan modul ini ke supervise dengan menulis
   `"true"` ke `~/workspace/wguard-mqtt/.supervise-enabled` saat install
-  awal. Tanpa flag itu supervise diam — modul yang terinstall di VM ini
-  ikut dicek, yang tidak terinstall tidak dicek.
-- `~/workspace/wguard-mqtt/supervise.sh` — penjaga client, dipanggil
-  tiap 5 menit via cron sistem dan via tugas runtime
-  `wguard-mqtt-client-watchdog` (interval 5 menit — pemicu yang bertahan
-  saat VM diganti). Urutan ceknya: (0) flag `.supervise-enabled`;
-  (1) dependensi pip `paho-mqtt` + `PySocks` (install ulang kalau hilang);
-  (2) daemon `cron` (nyalakan lagi kalau mati); (3) crontab sistem
-  (pasang ulang dua baris kalau hilang); (4) tunnel `wgtcp` up dulu —
-  kalau tunnel mati, jangan start MQTT, tunggu tunnel up; (5) file
-  kredensial ada; (6) proses `muse-mqtt-client.py` untuk direktori ini
-  masih hidup atau tidak — kalau mati, nyalakan ulang; (7) script hook
-  jawab-inbox di `~/hooks/scripts/` — kalau hilang/diubah, pulihkan dari
-  `~/workspace/wguard-mqtt/hook-jawab-inbox.sh` (blok ini jalan bila modul
-  aktif, sama seperti client: flag `.supervise-enabled`). Reconnect ke
-  broker ditangani client sendiri (heartbeat status tiap 25 dtk +
-  backoff auto-reconnect paho 1..30 dtk). Semua aksi supervise dicatat
-  di `supervise.log`, dan hasil tiap jalan ditulis ke
-  `.supervise-status` (`OK` / `REPAIRED` / `WAITING` / `FAILED` / `OFF`).
-- `BASE` dihitung dari lokasi `supervise.sh` sendiri, bukan `$HOME` —
-  cron sistem jalan dengan `HOME=/root`, dan supervise lama (pakai
-  `$HOME`) malah membuat direktori bayangan `/root/workspace/wguard-mqtt`
-  dan tidak pernah mengawasi client yang benar (terbukti 1 Des 2026).
-- Cron: `*/5 * * * * ~/workspace/wguard-mqtt/supervise.sh`.
+  awal, lalu menyisipkan blok MQTT ke supervise WGuard dengan
+  `mqtt-splice-supervise.py` (idempotent — ganti blok lama kalau marker
+  sudah ada, tambah kalau belum). Tanpa flag itu blok MQTT diam — modul
+  yang terinstall di VM ini ikut dicek, yang tidak terinstall tidak
+  dicek. WGuard wajib sudah terpasang; kalau file supervise-nya tidak
+  ada, install gagal bersih.
+- Blok MQTT, dipanggil tiap 5 menit via cron runtime `wg-tunnel-watchdog`
+  (interval 5 menit — pemicu yang bertahan saat VM diganti; pemicu
+  tunggal, bukan lagi cron sistem + cron watchdog MQTT). Urutan ceknya,
+  rantai berurutan tunnel dulu baru MQTT: (0) flag `.supervise-enabled`;
+  (1) tunnel `wgtcp` up dulu (healthz `127.0.0.1:18080`) — kalau tunnel
+  mati, jangan start MQTT, tunggu tunnel up; (2) dependensi pip
+  `paho-mqtt` + `PySocks` (install ulang kalau hilang — `apt-get update`
+  dulu, pelajaran recycle 1 Des 2026); (3) file kredensial ada; (4) proses
+  `muse-mqtt-client.py` untuk direktori ini masih hidup atau tidak —
+  kalau mati, nyalakan ulang; (5) script hook jawab-inbox di
+  `~/hooks/scripts/` — kalau hilang/diubah, pulihkan dari
+  `~/workspace/wguard-mqtt/hook-jawab-inbox.sh`; (6) hook jawab-inbox
+  masih polling — dicek dari jejaknya (entri terakhir hooks log < 5
+  menit). Hook itu milik runtime, jadi supervise TIDAK BISA me-restart-nya
+  sendiri: kalau hook mati atau dinonaktifkan, status jadi `FAILED`
+  supaya cron watchdog melapor dan Muse mengaktifkannya lagi. Reconnect
+  ke broker ditangani client sendiri (heartbeat status tiap 25 dtk +
+  backoff auto-reconnect paho 1..30 dtk). Semua aksi blok MQTT dicatat
+  di `~/workspace/wguard-mqtt/supervise.log`, dan hasil tiap jalan
+  ditulis ke `.supervise-status` (`OK` / `REPAIRED` / `WAITING` /
+  `FAILED` / `OFF`). Laporan MQTT (REPAIRED singkat, FAILED + 5 baris
+  log) kini dibaca dan dikirim cron `wg-tunnel-watchdog` ke chat utama —
+  bukan lagi ke side chat modul.
+- `BASE` dihitung dari lokasi blok ini, bukan `$HOME` — cron sistem jalan
+  dengan `HOME=/root`, dan supervise lama (pakai `$HOME`) malah membuat
+  direktori bayangan `/root/workspace/wguard-mqtt` dan tidak pernah
+  mengawasi client yang benar (terbukti 1 Des 2026).
+- Daemon cron + crontab sistem TIDAK lagi dijaga: keduanya hilang tiap
+  VM diganti dan pemicu runtime sudah cukup.
 
 Setelah VM diganti/direcycle: yang persisten di `~/workspace` adalah
-kode client, `mqtt-cred.json`, flag `.supervise-enabled`, dan
-`supervise.sh` — crontab sistem, daemon cron, dan paket pip ikut hilang
-bersama VM. Tugas runtime watchdog (bertahan saat recycle) memicu
-`supervise.sh`, yang memulihkan sisanya sendiri. Menjalankan ulang
-`bash modules/mqtt/install.sh` (kredensial sudah ada, tidak minta
-password lagi) juga memulihkan semuanya.
+kode client, `mqtt-cred.json`, flag `.supervise-enabled`, dan blok MQTT
+di supervise WGuard — crontab sistem, daemon cron, dan paket pip ikut
+hilang bersama VM. Cron runtime `wg-tunnel-watchdog` (bertahan saat
+recycle) memicu supervise WGuard, yang memulihkan sisanya sendiri.
+Menjalankan ulang `bash modules/mqtt/install.sh` (kredensial sudah ada,
+tidak minta password lagi) juga memulihkan semuanya.
 
 ## Menjawab inbox (hook, poll 30 detik)
 
@@ -178,8 +194,9 @@ Lalu kirim pesan tes dari panel ke Muse ini, cek `ls ~/workspace/wguard-mqtt/inb
 | `hook-jawab-inbox.sh` | Script polling hook: `wake` hanya bila ada surat baru, `silent` bila kosong (poll 30 dtk). |
 | `publish-reply.py` | Pengirim balasan ke `.../out` via SOCKS5 (dipakai hook jawab-inbox). |
 | `hook-jawab-inbox.md` | Definisi hook jawab-inbox (id `wguard-mqtt-jawab-inbox`, poll 30 detik, `{MUSE_ID}` diganti saat install). |
-| `cron-watchdog.md` | Definisi tugas watchdog client (id `wguard-mqtt-client-watchdog`, interval 5 menit, pemicu `supervise.sh`). |
-| `install.sh` | Installer modul + pendaftar supervise/keep-alive (identitas dari `wg-muse.conf`). |
+| `mqtt-supervise-block.sh` | Blok MQTT untuk supervise WGuard (fungsi `supervise_mqtt()`, gate flag, rantai tunnel → client → hook). |
+| `mqtt-splice-supervise.py` | Penyisip idempotent blok MQTT ke `~/workspace/wg-userspace/supervise.sh` (marker `# BEGIN/END WGUARD-MQTT`). |
+| `install.sh` | Installer modul + pendaftar supervise/keep-alive (identitas dari `wg-muse.conf`, splice blok MQTT). |
 | `muse-ids.conf` | Tabel IP tunnel -> id Muse. |
 | `README.md` | File ini. |
 | `TEST-RESULTS.md` | Hasil uji lokal (angka asli). |
