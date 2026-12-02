@@ -267,6 +267,10 @@ nama grup, tujuan, atau contoh yang di-hardcode di mana pun.
   + kotak kirim + file bersama). Panel subscribe `group/+/in` dan
   merekam balasan anggota ke thread (pesan panel sendiri tidak dicatat
   2x — sudah disimpan saat kirim). Messaging 1:1 tidak berubah.
+- Panel file bersama di tampilan grup itu collapsible (perbaikan 2 Des
+  2026): kolom kanan 320px dengan tombol toggle "File" di kepala chat
+  (status tersimpan di localStorage `wgm_files`); saat disembunyikan chat
+  memakai lebar penuh. Di layar sempit panel jadi drawer dari kanan.
 - Yang BELUM di V1: diskusi multi-Muse live (Muse B–E belum install
   modul MQTT, jadi belum ada Muse kedua untuk diajak diskusi); ack
   per-anggota untuk pesan grup (panel belum menandai "diterima" per

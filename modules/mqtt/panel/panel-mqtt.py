@@ -481,14 +481,28 @@ border-bottom:1px solid #222;border-left:3px solid transparent}
 .dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#555;flex:none}
 .dot.on{background:#fff}.dot.off{background:#444}
 .chat{flex:1;display:flex;flex-direction:column;padding:16px;min-width:0}
-#chatHead{border-bottom:1px solid #333;padding-bottom:8px;flex:none}
+#chatHead{border-bottom:1px solid #333;padding-bottom:8px;flex:none;display:flex;align-items:flex-start;gap:8px}
+#chatHead .headMain{flex:1;min-width:0}
+#filesToggle{display:none;flex:none;align-items:center;gap:6px;padding:8px 10px}
+#filesToggle.on{background:#444;color:#fff;border-color:#666}
+#chatBody{flex:1;display:flex;min-height:0;gap:12px;margin-top:10px}
+#chatMain{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0}
+/* Panel file bersama di kanan tampilan grup: collapsible, chat selalu kelihatan */
+#groupInfo{display:none;flex:none;width:320px;flex-direction:column;min-height:0;
+border:1px solid #333;border-radius:8px;padding:10px 12px;background:#1c1c1c;overflow:auto}
+#groupInfo.open{display:flex}
+#groupFiles{max-height:240px;overflow:auto}
+.filesHead{display:flex;align-items:center;justify-content:space-between;flex:none;
+font-size:13px;font-weight:700;color:#ccc;margin-bottom:6px}
+.filesHead button{background:none;border:0;color:#999;cursor:pointer;padding:6px;display:flex}
+.filesHead button:hover{color:#fff}
 #musePicker{background:none;border:0;color:#eee;padding:0;cursor:default;
 text-align:left;display:flex;align-items:center;gap:8px}
 #musePicker .chev{display:none;color:#999;flex:none}
 #chatTitle{font-size:16px;font-weight:700}
 #chatHead .st{font-size:13px;color:#bbb}
 #log{flex:1;overflow:auto;background:#000;border:1px solid #333;
-border-radius:8px;padding:12px;margin:10px 0}
+border-radius:8px;padding:12px;margin:0 0 10px;min-height:0}
 @media(max-width:700px){
 header{padding:10px 12px}header .sub{display:none}
 .chat{padding:12px}
@@ -499,7 +513,12 @@ header{padding:10px 12px}header .sub{display:none}
 border-right:1px solid #333;transform:translateX(-105%);
 transition:transform .25s ease;background:#1c1c1c}
 #side.open{transform:none;box-shadow:4px 0 24px rgba(0,0,0,.5)}
-#sideClose{display:block}}
+#sideClose{display:block}
+#chatBody{gap:0}
+#groupInfo{position:fixed;top:0;right:0;bottom:0;width:min(340px,88vw);z-index:20;
+border-radius:0;border-left:1px solid #333;transform:translateX(105%);
+transition:transform .25s ease;display:flex}
+#groupInfo.open{transform:none;box-shadow:-4px 0 24px rgba(0,0,0,.5)}}
 .msg{margin:8px 0;max-width:80%;padding:8px 12px;border-radius:8px;font-size:14px;
 white-space:pre-wrap;word-break:break-word}
 .msg.out{background:#333;margin-left:auto;text-align:right}
@@ -553,11 +572,18 @@ padding:20px;width:100%;max-width:360px}
 </div></div></header>
 <main>
 <div class="shell">
-<div id="overlay" onclick="closeDrawer()"></div>
+<div id="overlay" onclick="closeDrawers()"></div>
 <aside id="side"><div class="sideHead"><h3>Muse</h3><button id="sideClose" onclick="closeDrawer()" aria-label="Tutup daftar Muse"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div><div id="list"></div><h3>Grup</h3><div id="glist"></div><div style="padding:12px 14px"><button class="ghost" style="width:100%" onclick="openGroupModal()">+ Buat grup</button></div></aside>
 <section class="chat" id="chat">
-<div id="chatHead"><button id="musePicker" onclick="openDrawer()" title="Pilih Muse"><span id="chatTitle">Chat</span><svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg></button><div class="st" id="chatStatus"></div></div>
-<div id="groupInfo" style="display:none;flex:none;border:1px solid #333;border-radius:8px;padding:10px 12px;margin-top:10px;background:#1c1c1c">
+<div id="chatHead"><div class="headMain"><button id="musePicker" onclick="openDrawer()" title="Pilih Muse"><span id="chatTitle">Chat</span><svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg></button><div class="st" id="chatStatus"></div></div><button id="filesToggle" class="ghost" onclick="toggleFilesPanel()" aria-label="Tampilkan atau sembunyikan panel file" title="Tampilkan panel file"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/></svg><span>File</span></button></div>
+<div id="chatBody">
+<div id="chatMain">
+<div id="log"></div>
+<div class="row"><textarea id="inp" rows="1" placeholder="Tulis pesan ke Muse ini..." autocomplete="off"></textarea>
+<button id="sendBtn" class="sendbtn" aria-label="Kirim" title="Kirim (tahan untuk Broadcast)"><svg class="ic-send" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg><svg class="ic-bc" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2"/><path d="M4.93 19.07a10 10 0 0 1 0-14.14"/><path d="M7.76 16.24a6 6 0 0 1 0-8.49"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg></button></div>
+</div>
+<aside id="groupInfo" aria-label="File bersama">
+<div class="filesHead"><span>File bersama</span><button id="filesClose" onclick="setFilesOpen(false)" aria-label="Tutup panel file"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
 <div id="groupBrief" style="font-size:13px;color:#ccc;line-height:1.6"></div>
 <div id="groupFiles" style="margin-top:8px;font-size:13px"></div>
 <pre id="fileView" style="display:none;white-space:pre-wrap;word-break:break-word;background:#000;border:1px solid #333;border-radius:8px;padding:10px;max-height:200px;overflow:auto;font-size:13px"></pre>
@@ -566,10 +592,8 @@ padding:20px;width:100%;max-width:360px}
 <button class="ghost" onclick="saveGroupFile()">Simpan file</button>
 </div>
 <textarea id="fileContent" rows="3" placeholder="Isi file teks..." style="width:100%;margin-top:6px"></textarea>
+</aside>
 </div>
-<div id="log"></div>
-<div class="row"><textarea id="inp" rows="1" placeholder="Tulis pesan ke Muse ini..." autocomplete="off"></textarea>
-<button id="sendBtn" class="sendbtn" aria-label="Kirim" title="Kirim (tahan untuk Broadcast)"><svg class="ic-send" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg><svg class="ic-bc" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2"/><path d="M4.93 19.07a10 10 0 0 1 0-14.14"/><path d="M7.76 16.24a6 6 0 0 1 0-8.49"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg></button></div>
 </section>
 </div></main>
 <div class="modal" id="pwModal"><div class="box">
@@ -661,7 +685,6 @@ async function refresh(){
   if(cur){
     document.getElementById('chatTitle').textContent='Chat — '+cur.name;
     document.getElementById('chatStatus').textContent=(cur.online?'Online':'Offline')+' • '+cur.ip+' • Terakhir terlihat: '+(cur.last_seen||'-');
-    document.getElementById('groupInfo').style.display='none';
     inpEl.placeholder='Tulis pesan ke Muse ini...';
   } else if(isGroup){
     const g=groups.find(x=>x.id===gsel);
@@ -672,6 +695,7 @@ async function refresh(){
       inpEl.placeholder='Tulis pesan ke grup ini...';
     }
   }
+  applyFilesPanel();
 }
 function openDrawer(){
   if(window.matchMedia('(max-width:700px)').matches){
@@ -681,9 +705,49 @@ function openDrawer(){
 }
 function closeDrawer(){
   document.getElementById('side').classList.remove('open');
-  document.getElementById('overlay').classList.remove('show');
+  if(!document.getElementById('groupInfo').classList.contains('open'))
+    document.getElementById('overlay').classList.remove('show');
 }
-document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeDrawer();closeUserMenu();closePwModal();closeGroupModal();}});
+function closeDrawers(){closeDrawer();closeFilesDrawer();}
+// Panel file bersama di kanan tampilan grup: collapsible, status tersimpan.
+// Default terbuka di desktop; di layar sempit (<=700px) default tertutup dan
+// panel tampil sebagai drawer dari kanan (overlay menutupnya).
+function filesOpenStored(){
+  try{return localStorage.getItem('wgm_files')!=='0';}catch(e){return true;}
+}
+let filesOpen=filesOpenStored();
+if(window.matchMedia('(max-width:700px)').matches)filesOpen=false;
+function setFilesOpen(v){
+  filesOpen=v;
+  try{localStorage.setItem('wgm_files',v?'1':'0');}catch(e){}
+  applyFilesPanel();
+}
+function toggleFilesPanel(){setFilesOpen(!filesOpen);}
+function applyFilesPanel(){
+  const isGroup=sel&&sel.indexOf('group:')===0;
+  const tg=document.getElementById('filesToggle');
+  const panel=document.getElementById('groupInfo');
+  const ov=document.getElementById('overlay');
+  tg.style.display=isGroup?'inline-flex':'none';
+  const narrow=window.matchMedia('(max-width:700px)').matches;
+  const open=isGroup&&filesOpen;
+  panel.classList.toggle('open',open);
+  tg.classList.toggle('on',open);
+  tg.title=open?'Sembunyikan panel file':'Tampilkan panel file';
+  if(open&&narrow)ov.classList.add('show');
+  else if(!document.getElementById('side').classList.contains('open'))ov.classList.remove('show');
+}
+function closeFilesDrawer(){
+  if(window.matchMedia('(max-width:700px)').matches&&filesOpen)setFilesOpen(false);
+}
+let lastNarrow=window.matchMedia('(max-width:700px)').matches;
+window.addEventListener('resize',()=>{
+  const narrow=window.matchMedia('(max-width:700px)').matches;
+  if(narrow!==lastNarrow){lastNarrow=narrow;
+    if(narrow)filesOpen=false;else filesOpen=filesOpenStored();
+    applyFilesPanel();}
+});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeDrawer();closeFilesDrawer();closeUserMenu();closePwModal();closeGroupModal();}});
 function toggleUserMenu(e){
   e.stopPropagation();
   document.getElementById('userMenu').classList.toggle('open');
@@ -724,14 +788,12 @@ async function submitPw(){
 async function openChat(id,name){
   saveSel(id);
   document.getElementById('chatTitle').textContent='Chat — '+name;
-  document.getElementById('groupInfo').style.display='none';
   closeDrawer();
   await loadLog();refresh();
 }
 async function openGroup(id){
   saveSel('group:'+id);
   closeDrawer();
-  document.getElementById('groupInfo').style.display='block';
   document.getElementById('fileView').style.display='none';
   await loadGroupFiles(id);
   await loadLog();refresh();
@@ -772,7 +834,6 @@ async function submitGroup(){
   }catch(e){err.textContent='Tidak bisa terhubung ke panel.';}
 }
 function showGroupInfo(g){
-  document.getElementById('groupInfo').style.display='block';
   const b=document.getElementById('groupBrief');
   b.innerHTML='';
   [['Tujuan',g.goal],['Deskripsi',g.description||'-'],['Hasil yang diharapkan',g.expected_result||'-'],['Anggota',g.members.join(', ')],['Lead',g.members[0]||'-']].forEach(([k,v])=>{

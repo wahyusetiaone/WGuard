@@ -261,3 +261,58 @@ Yang BELUM diuji / terbuka:
   "diterima" per anggota).
 - Celah pemulihan supervise: bagian WGuard (apt install) bisa menahan
   blok MQTT ~menit; client sempat mati walau tunnel sudah up.
+
+## Perbaikan layout tampilan grup — panel file collapsible (2 Des 2026 ~20:47 WIB)
+
+Bug (laporan Wahyu 2 Des ~20:39, grup "Tim Marketplace Toko Roti Puspa"):
+tampilan grup menumpuk semua isi `#groupInfo` (brief + daftar 16 file +
+preview + editor file) sebagai blok `flex:none` DI ATAS thread chat di
+satu kolom — thread chat (`#log`, `flex:1`) terjepit sampai tinggi 0 dan
+tidak kelihatan sama sekali. Bukan panel menimpa dari samping: tidak ada
+kolom kanan sama sekali di layout lama.
+
+Perbaikan (panel-mqtt.py, hanya string PAGE: CSS/HTML/JS — kode Python/API
+tidak disentuh):
+- Tampilan grup kini dua kolom: chat di kiri (`#chatMain`, `flex:1`,
+  selalu kelihatan) + panel file di kanan (`#groupInfo`, lebar 320px,
+  `overflow:auto` sendiri). Preview file dirender di dalam kolom file.
+- Tombol toggle "File" (ikon SVG panel + teks, hitam-abu) di kepala chat,
+  hanya tampil di tampilan grup; ada juga tombol tutup (X SVG) di kepala
+  panel. Saat panel disembunyikan, chat memakai lebar penuh.
+- Status toggle tersimpan di localStorage (`wgm_files`, '1'/'0'); default
+  terbuka di desktop. Di layar sempit (<=700px) panel jadi drawer dari
+  kanan (default tertutup; overlay menutupnya; Escape menutupnya). Resize
+  melewati breakpoint 700px: ke mobile -> panel tertutup; ke desktop ->
+  kembali ikut simpanan.
+- Daftar file dibatasi `max-height:240px` + scroll sendiri supaya editor
+  file tetap terjangkau di panel.
+
+Verifikasi (2 Des 2026 ~20:45-20:50 WIB):
+- `python3 -m py_compile` panel lolos; `node --check` pada JS yang
+  diekstrak dari PAGE lolos.
+- HTML PAGE seimbang (parser: 0 error, 0 tag tak tertutup); semua id kunci
+  (`filesToggle`, `chatBody`, `chatMain`, `groupInfo`, `filesClose`,
+  `groupBrief`, `groupFiles`, `fileView`, `fileName`, `fileContent`) 1x;
+  urutan struktur chatHead < chatBody < chatMain < log < input < aside
+  file (preview + editor di dalam aside).
+- Uji fungsional logika toggle (node, stub DOM minimal, kode asli dari
+  panel): 27 assert lolos, 0 gagal — buka/tutup + persistensi localStorage,
+  tombol hilang + panel tertutup di chat 1:1, default tertutup di mobile,
+  drawer mobile + overlay, overlay bertahan saat drawer kiri terbuka,
+  resize mobile<->desktop.
+- Deploy: backup live dulu (`/root/wguard-mqtt-backup-20261202-2045/`),
+  scp file baru, `systemctl restart wguard-mqtt-panel` -> active,
+  `/login` HTTP 200, md5 live sama dengan lokal terverifikasi
+  (`1293f1110f92fd3719a6543e072ecabd`), listener tetap hanya
+  127.0.0.1:8090 + 10.200.200.1:8090. Panel tersambung lagi ke broker
+  (koneksi 127.0.0.1:56267 -> 1883); client Muse A hidup (pid 2240).
+- Data grup live TIDAK disentuh: grup `grp-2c6bbe7c` utuh (anggota
+  muse-a/d/e, 10 pesan grup, 65 pesan 1:1, 25 file di folder bersama saat
+  dicek). Tidak ada pesan tes yang dikirim ke grup itu.
+- `git diff` hanya menyentuh `modules/mqtt/panel/panel-mqtt.py` (+76/-15),
+  semua di dalam string PAGE — API, DB, MQTT tidak berubah.
+
+Yang BELUM terverifikasi (butuh browser sungguhan):
+- Rasa klik toggle + tampilan visual persis di layar Wahyu (desktop dan
+  HP) — belum ada browser di VM ini; yang teruji adalah struktur HTML,
+  sintaks JS, dan state machine toggle.
