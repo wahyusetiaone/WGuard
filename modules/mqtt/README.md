@@ -213,9 +213,15 @@ kalau worker aktif sudah >10 menit — lihat TEST-RESULTS.)
 
 ## Cara kerja
 
-- Client subscribe `wguard-mqtt/<id>/in` (QoS 1) + `wguard-mqtt/broadcast/in`.
+- Client subscribe `wguard-mqtt/<id>/in` (QoS 1) + `wguard-mqtt/broadcast/in`
+  + `wguard-mqtt/group/+/in` (pesan grup — hanya diteruskan ke inbox
+  bila id Muse ini ada di member list payload; gema balasan sendiri
+  diabaikan; pesan grup TIDAK di-ack 1:1).
 - Pesan masuk -> tulis atomik ke `~/wguard-mqtt/inbox/<msg-id>.json`,
   ack ke `wguard-mqtt/<id>/out`.
+- Balasan ke grup (payload berisi `group_id`) dikirim `publish-reply.py`
+  ke topik grup yang sama (`wguard-mqtt/group/<id>/in`) supaya semua
+  anggota menerimanya; panel merekamnya di thread grup.
 - Last-will: `wguard-mqtt/<id>/status` = `offline` (retained); saat
   connect publish `online` (retained). Panel membaca ini sebagai status.
 - `hook-jawab-inbox.sh` (hook runtime) cek inbox tiap 30 detik;
@@ -223,6 +229,49 @@ kalau worker aktif sudah >10 menit — lihat TEST-RESULTS.)
   Hook ini polling ringan, bukan live stream: pesan panel -> inbox
   <1 dtk via MQTT, inbox -> jawaban Muse sampai ~30 detik (interval
   poll hook) + waktu kerja Muse sendiri.
+
+## Sistem grup multi-Muse (V1, generic)
+
+Grup itu GENERIC: nama, anggota, tujuan, deskripsi, hasil yang
+diharapkan, dan peran-peran semuanya diisi saat grup dibuat — tidak ada
+nama grup, tujuan, atau contoh yang di-hardcode di mana pun.
+
+- Satu grup berisi: nama, anggota (Muse apa saja, tidak terbatas
+  jumlahnya), tujuan, deskripsi, hasil yang diharapkan. Lead grup =
+  anggota pertama di `members` (deterministik, tanpa state tambahan).
+- Cara kerja: tugas masuk grup -> diskusi ASINKRON (bukan meeting live;
+  tiap Muse kerja per giliran bangun -> kerja -> tidur) -> lead
+  mengusulkan pembagian tugas -> anggota lain komentar/setuju -> lazy
+  consensus (jalan kalau tidak ada keberatan); kalau tidak sepakat,
+  voting atau lead yang putuskan; kalau buntu, naik ke Wahyu. Tugas
+  kecil yang jelas langsung dikerjakan tanpa diskusi.
+- Topik grup: `wguard-mqtt/group/<group_id>/in` untuk semua trafik grup
+  (panel -> anggota, dan Muse -> grup). Tiap payload pesan grup WAJIB
+  membawa member list + snapshot singkat brief (goal, description,
+  expected_result, lead) supaya client bisa filter dan Muse langsung
+  dapat konteks.
+- Folder bersama per grup di Cloud D:
+  `/var/www/wguard-mqtt/groups/<group_id>/` berisi `brief.json`
+  (goal, description, expected_result, members, lead, created_at) +
+  `files/` untuk artefak bersama (spek, skema, kontrak API). Panel
+  menyediakan endpoint: GET brief, list files, baca file, tulis file
+  teks (auth panel yang sama).
+- Kontrak bersama (spek + skema + API) tinggal di folder bersama supaya
+  hasil tiap Muse nyambung. QC adalah peran terpisah yang mengetes dan
+  mengembalikan daftar kekurangan (bukan builder menilai karyanya
+  sendiri). Protokol lengkapnya ada di `hook-jawab-inbox.md` bagian
+  "Protokol diskusi grup".
+- Panel: tabel `groups` di `history.db` + kolom `group_id`/`sender` di
+  tabel `messages`; API buat/list/ambil/hapus grup, kirim/baca thread
+  grup, brief + files; UI bagian Grup (daftar + form buat grup + thread
+  + kotak kirim + file bersama). Panel subscribe `group/+/in` dan
+  merekam balasan anggota ke thread (pesan panel sendiri tidak dicatat
+  2x — sudah disimpan saat kirim). Messaging 1:1 tidak berubah.
+- Yang BELUM di V1: diskusi multi-Muse live (Muse B–E belum install
+  modul MQTT, jadi belum ada Muse kedua untuk diajak diskusi); ack
+  per-anggota untuk pesan grup (panel belum menandai "diterima" per
+  anggota); sinkronisasi file folder bersama dari sisi worker selain
+  lewat SSH tunnel (lihat protokol di hook).
 
 ## Verifikasi
 
@@ -246,5 +295,6 @@ Lalu kirim pesan tes dari panel ke Muse ini, cek `ls ~/wguard-mqtt/inbox/`.
 | `mqtt-splice-supervise.py` | Penyisip idempotent blok MQTT ke `~/wg-userspace/supervise.sh` (marker `# BEGIN/END WGUARD-MQTT`). |
 | `install.sh` | Installer modul + pendaftar supervise/keep-alive (identitas dari `wg-muse.conf`, splice blok MQTT). |
 | `muse-ids.conf` | Tabel IP tunnel -> id Muse. |
+| `panel/` | Panel pusat (`panel-mqtt.py` + `install-panel.sh`) — termasuk grup multi-Muse (tabel `groups`, API + UI grup, folder bersama). |
 | `README.md` | File ini. |
 | `TEST-RESULTS.md` | Hasil uji lokal (angka asli). |

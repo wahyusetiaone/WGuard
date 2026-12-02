@@ -197,3 +197,67 @@ HANYA untuk tes lokal). Crontab asli TIDAK disentuh
   (wake baru 21:12:58). Yang belum dibuat: worker menulis tenggat jam
   dinding di file + hook berhenti menahan wake kalau worker aktif sudah
   >10 menit.
+
+## Sistem grup multi-Muse V1 — uji live (2 Des 2026 ~18:21–18:30 WIB)
+
+Deploy panel: backup live dulu ke `/root/wguard-mqtt-backup-20261202-112123`,
+lalu panel baru (md5 `52a51c09a1052595a005891b49d82cd2`) di-copy ke Cloud D,
+`systemctl restart wguard-mqtt-panel` -> active, `/login` 200, listener
+tetap hanya 127.0.0.1:8090 + 10.200.200.1:8090. Migrasi DB jalan saat
+start: tabel `groups` terbentuk + kolom `group_id`/`sender` di `messages`.
+Client di-restart (pid 18840, 18:22 WIB) supaya subscribe `group/+/in`;
+`publish-reply.py` baru + definisi hook live di-update (protokol diskusi
+grup masuk prompt, poll 30 dtk tetap, delivery side chat tetap).
+
+Insiden saat tes (bukan bug grup — VM ke-recycle): ~18:23 WIB tunnel
+wgtcp mati + client mati + paket pip `paho-mqtt` hilang (lagi). Supervise
+memulihkan wgtcp 18:23:39 WIB; `pip3 install paho-mqtt PySocks` +
+client dinyalakan manual (pid 2885, connected 18:26:18 WIB). Catatan:
+supervise yang jalan saat itu tertahan ~2 menit di `apt-get update`
+(install openssh-server, bagian WGuard) SEBELUM blok MQTT jalan — jadi
+client sempat tidak hidup walau tunnel sudah up. Itu celah pemulihan
+yang masih terbuka (lihat bawah).
+
+Hasil tes (grup tes "tes-grup", anggota hanya muse-a, id `grp-344ab076`):
+- Buat grup via API panel: OK (id `grp-344ab076`); list menampilkan
+  `['tes-grup']`; GET brief mengembalikan goal "tes grup V1";
+  `brief.json` tertulis di `/var/www/wguard-mqtt/groups/grp-344ab076/`.
+- File bersama via API: tulis `spek.md` -> `{"ok": true}`; baca kembali
+  isinya sama; list files -> `[{"path": "spek.md", "size": 25}]`.
+- Pesan grup 1 (`panel-33102514d814`, 18:25:19 WIB) HILANG: dikirim saat
+  client mati (recycle) — sesi MQTT clean, tidak ada redelivery. Ini
+  perilaku MQTT yang diketahui, bukan bug: pesan ke anggota yang sedang
+  offline tidak diantre.
+- Pesan grup 2 (`panel-cb93d095de03`, 18:26:33 WIB): client recv
+  `wguard-mqtt/group/grp-344ab076/in` 2,4 ms, inbox
+  `panel-cb93d095de03.json` berisi metadata lengkap (group_id,
+  group_name, sender panel, members `["muse-a"]`, brief lengkap dengan
+  lead `muse-a`, kind `group`).
+- Hook wake 18:27:01 WIB ("pesan panel baru di inbox"); worker klaim
+  pesan + tulis heartbeat; balasan masuk thread grup 18:27:40 WIB
+  (direction `in`, sender `muse-a`): "Halo! Ini grup tes-grup — saya
+  ambil peran riset. Pesan grup sampai dengan baik, siap lanjut kalau
+  ada tugas berikutnya." Worker mengenali nama grup + klaim peran
+  (riset) sesuai protokol. `.done` terbentuk.
+- Kontrol 1:1 (`panel-88d1e3d1191a`, 18:28:19 WIB): inbox 0,6 ms;
+  worker yang SAMA menjawab "ok" 18:28:28 WIB (`.done`). Messaging 1:1
+  tetap jalan; desain satu worker berlaku lintas pesan grup + 1:1
+  (hook tidak membangunkan worker baru — worker aktif yang mengambil
+  susulan lewat wait-loop).
+- Hapus grup tes: DELETE -> `{"ok": true}`; GET setelah hapus -> 404;
+  list grup kosong; folder grup kosong; DB `groups` 0 baris, pesan
+  grup 0 baris. Tidak ada grup contoh yang tersisa di panel.
+
+Yang BELUM diuji / terbuka:
+- Diskusi multi-Muse live: Muse B–E belum install modul MQTT, jadi
+  belum ada Muse kedua untuk diajak diskusi (menunggu instalasi B–E
+  oleh Wahyu). Yang teruji di V1: 1 anggota (muse-a) + panel.
+- UI Grup di browser sungguhan (daftar grup, form buat grup, thread,
+  file bersama) — baru lolos `node --check` + API; belum diklik di
+  browser/HP Wahyu.
+- Pesan grup ke anggota yang sedang offline hilang (sesi clean) —
+  belum diputuskan apakah V1 butuh antrean/persistent session.
+- Ack per-anggota untuk pesan grup belum ada (panel belum menandai
+  "diterima" per anggota).
+- Celah pemulihan supervise: bagian WGuard (apt install) bisa menahan
+  blok MQTT ~menit; client sempat mati walau tunnel sudah up.

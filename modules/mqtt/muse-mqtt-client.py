@@ -14,7 +14,10 @@ Jangan hardcode password di file — lewat env / file cred (600) saja.
 Perilaku:
 - Connect ke broker via tunnel WGuard (TCP). Outbound dari VM, jadi
   TIDAK butuh inbound forward / forwardReverse baru.
-- subscribe wguard-mqtt/<id>/in (QoS 1) + wguard-mqtt/broadcast/in.
+- subscribe wguard-mqtt/<id>/in (QoS 1) + wguard-mqtt/broadcast/in
+  + wguard-mqtt/group/+/in (pesan grup — hanya diteruskan ke inbox
+  bila id Muse ini ada di member list payload; gema pesan sendiri
+  diabaikan; pesan grup TIDAK di-ack 1:1).
 - Last-will: wguard-mqtt/<id>/status = "offline" (retained); saat
   connect publish "online" (retained). Panel membaca ini sebagai status.
 - Heartbeat: publish status "online" tiap 25 dtk (sama ritme keepalive WG).
@@ -90,6 +93,7 @@ def on_connect(client, userdata, flags, rc, properties=None):
         log.info("connected to %s:%s as %s", MQTT_HOST, MQTT_PORT, MUSE_ID)
         client.subscribe(f"{TOPIC_PREFIX}/{MUSE_ID}/in", qos=1)
         client.subscribe(f"{TOPIC_PREFIX}/broadcast/in", qos=1)
+        client.subscribe(f"{TOPIC_PREFIX}/group/+/in", qos=1)
         client.publish(f"{TOPIC_PREFIX}/{MUSE_ID}/status", "online", qos=1, retain=True)
     else:
         log.warning("connect gagal rc=%s", rc)
@@ -108,10 +112,30 @@ def on_message(client, userdata, msg):
         except ValueError:
             data = {"text": payload}
         data.setdefault("topic", msg.topic)
+        parts = msg.topic.split("/")
+        is_group = len(parts) == 4 and parts[1] == "group" and parts[3] == "in"
+        if is_group:
+            # Pesan grup: hanya untuk anggota (member list di payload).
+            # Bukan anggota -> abaikan. Gema balasan sendiri -> abaikan.
+            members = data.get("members") or []
+            if MUSE_ID not in members:
+                log.info("group %s bukan untuk %s (members=%s) — abaikan",
+                         parts[2], MUSE_ID, members)
+                return
+            sender = data.get("sender") or ""
+            if sender == MUSE_ID:
+                return
+            data["kind"] = "group"
+            data.setdefault("group_id", parts[2])
+            data.setdefault("from", sender)
         path, is_new = inbox_write(data)
         latency_ms = (time.time() - t0) * 1000
         log.info("recv topic=%s msg_id=%s new=%s inbox=%s %.1fms",
                  msg.topic, data.get("msg_id"), is_new, path, latency_ms)
+        if is_group:
+            # Ack 1:1 tidak berlaku untuk grup (panel mencatat pesan grup
+            # lewat thread, bukan ack per-Muse) — jangan kirim ack.
+            return
         ack = {"msg_id": data.get("msg_id"), "muse_id": MUSE_ID,
                "ack": "received", "inbox": os.path.basename(path),
                "ts": time.time()}

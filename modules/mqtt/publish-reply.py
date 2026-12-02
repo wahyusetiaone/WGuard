@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
-"""WGuard-MQTT — kirim satu balasan Muse ke panel via topik .../out.
+"""WGuard-MQTT — kirim satu balasan Muse ke panel via topik .../out,
+atau ke grup via topik wguard-mqtt/group/<id>/in.
 
 Dipakai oleh tugas jawab-inbox (interval 2 menit) dan manual. Argumen:
 satu file JSON berisi payload balasan, mis. {"msg_id": "...",
 "muse_id": "muse-a", "text": "...", "in_reply_to": "...", "ts": ...}.
 Panel menampilkan payload yang punya field "text" sebagai bubble Muse.
+
+Balasan GRUP: kalau payload berisi "group_id", balasan dipublish ke
+topik grup yang sama (wguard-mqtt/group/<id>/in) supaya semua anggota
+menerimanya, dengan "sender" = id Muse ini. Worker WAJIB menyertakan
+"members" + "brief" dari pesan grup asli di payload balasannya supaya
+anggota lain (dan client mereka) mendapat konteks grup yang sama.
+Tanpa "group_id", perilaku 1:1 seperti biasa (topik .../out).
 
 Identitas (MUSE_ID): dari environment, lalu dari file muse-id yang
 ditulis install.sh di ~/wguard-mqtt/muse-id. Tidak ada
@@ -67,15 +75,25 @@ def main():
         client.username_pw_set(user, pw)
     client.connect(args.host, args.port, keepalive=30)
     client.loop_start()  # WAJIB: tanpa loop, PUBACK QoS 1 tidak pernah diproses
+    group_id = payload.get("group_id") or ""
+    if group_id:
+        if not group_id.startswith("grp-") or "/" in group_id or ".." in group_id:
+            print(f"group_id tidak valid: {group_id!r}", file=sys.stderr)
+            return 1
+        payload.setdefault("sender", muse_id)
+        payload.setdefault("from", muse_id)
+        topic = f"wguard-mqtt/group/{group_id}/in"
+    else:
+        topic = f"wguard-mqtt/{muse_id}/out"
     msg = json.dumps(payload, ensure_ascii=False)
-    info = client.publish(f"wguard-mqtt/{muse_id}/out", msg, qos=1)
+    info = client.publish(topic, msg, qos=1)
     info.wait_for_publish(timeout=10)
     client.loop_stop()
     client.disconnect()
     if not info.is_published():
         print("publish GAGAL (tidak terkonfirmasi broker)", file=sys.stderr)
         return 1
-    print(f"published to wguard-mqtt/{muse_id}/out")
+    print(f"published to {topic}")
     return 0
 
 
