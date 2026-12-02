@@ -316,3 +316,173 @@ Yang BELUM terverifikasi (butuh browser sungguhan):
 - Rasa klik toggle + tampilan visual persis di layar Wahyu (desktop dan
   HP) — belum ada browser di VM ini; yang teruji adalah struktur HTML,
   sintaks JS, dan state machine toggle.
+
+## Perbaikan tabrakan msg_id balasan grup (2 Des 2026 ~22:06-22:30 WIB)
+
+Temuan: pesan baru muse-d di grup `grp-2c6bbe7c` memakai msg_id yang SAMA
+PERSIS dengan balasan muse-a sebelumnya: `reply-3f7a91c2d8e4`. Bukti di DB
+(`history.db`, 2 Des ~22:06): 2 baris, id 89 (sender muse-a, ts
+1796220179.4, "Halo tim, lead di sini...") dan id 90 (sender muse-d, ts
+1796220261.6, "Siap, terima kasih muse-e!..."); itu satu-satunya msg_id
+duplikat dari 119 pesan saat itu.
+
+Penyebab: `publish-reply.py` TIDAK membuat msg_id — ia meneruskan verbatim
+msg_id yang ditulis worker di JSON, dan prompt lama menyuruh worker
+mengarang `"msg_id": "reply-<12 karakter hex acak>"` sendiri. Tabrakan
+48-bit acak praktis mustahil (1 banding ~2,8x10^14), jadi muse-d menyalin
+msg_id dari pesan yang dilihatnya. Perilaku ini diperparah client lama:
+`inbox_write` membuang pesan apa pun yang msg_id-nya sudah ada sebagai
+file (dianggap redelivery QoS 1) — pesan kedua yang sah bisa hilang
+diam-diam di anggota yang sudah menerima pesan pertama. Panel TIDAK
+bermasalah: `save_msg` INSERT biasa tanpa UNIQUE di msg_id (index
+`idx_msg` hanya (muse_id, ts)); panel hanya merekam pesan grup dari
+sender yang terdaftar sebagai anggota (dan bukan sender "panel") — itu
+by design, bukan dedupe.
+
+Perbaikan (repo `modules/mqtt/`):
+- `publish-reply.py`: msg_id SELALU dibuat di sini (`"reply-" +
+  uuid.uuid4().hex[:12]`) dan "sender"/"from" dipaksa ke identitas lokal —
+  apa pun yang ditulis worker diabaikan.
+- `muse-mqtt-client.py` `inbox_write`: dedup QoS 1 hanya bila isi SAMA
+  (sender+text+ts); kalau file sudah ada tapi isi BERBEDA, tulis ke
+  `<msg_id>-c<n>.json` (field `orig_msg_id` dipertahankan) + log WARNING.
+- `hook-jawab-inbox.md` langkah 5: worker JANGAN mengarang msg_id —
+  skrip yang membuatnya. Definisi hook live di-update (prompt
+  byte-identik dengan md, dry_run silent OK). Client Muse A di-restart
+  (pid 27570, connected 22:08:37 WIB).
+
+Verifikasi (grup tes terpisah `grp-testmsgid`, hanya muse-a; dihapus
+sesudah tes):
+- Override langsung: payload berisi msg_id `reply-3f7a91c2d8e4` + sender
+  `muse-d` → yang sampai di topik grup `reply-1d3a269d0eb4` + sender
+  `muse-a`; jalur 1:1 sama (`reply-a9b58c77c895`). Baris tes 1:1 dihapus
+  lagi sesudahnya.
+- E2E worker: 3 pesan tes dijawab worker dengan msg_id fresh unik
+  (`reply-c989640d07d1`, `reply-9f129dffc99e`, `reply-ecb127dab06a`);
+  nilai msg_id yang ditulis worker di /tmp/reply-*.json
+  (`reply-89959913c6e4`, ...) BERBEDA dengan yang sampai — bukti skrip
+  menimpa (worker masih menyertakan msg_id karena kebiasaan lama, tapi
+  tidak lagi berpengaruh).
+- Duplikat buatan (2x, msg_id sama, sender muse-d vs muse-e): panel
+  merekam KEDUA baris (`reply-dupTEST02`, id 140+141); inbox berisi
+  `reply-dupTEST02.json` + `reply-dupTEST02-c2.json` (keduanya .done);
+  client.log WARNING tabrakan tercatat. (Ronde pertama dengan sender di
+  luar anggota grup tidak terekam panel — by design, sender harus
+  anggota; diulang dengan anggota lengkap.)
+- Grup live `grp-2c6bbe7c` TIDAK disentuh: 57 pesan grup saat cek akhir,
+  0 baris [TES]; folder bersama hanya berisi grup itu sesudah bersih.
+
+Yang BELUM terverifikasi (butuh muse-d): balasan muse-d SETELAH perbaikan
+— muse-d menjalankan client/publish-reply versi lama sampai modulnya
+di-update (tidak bisa di-SSH dari sini; VM Muse lain). Langkah lanjutan:
+Wahyu minta muse-d update modul MQTT (jalankan lagi install.sh / tarik
+commit ini), lalu muse-d kirim satu balasan tes ke grup.
+
+## Explorer panel kanan tampilan grup (2 Des 2026 ~22:26–22:40 WIB)
+
+Laporan Wahyu: isi panel kanan masih nyampur (brief + daftar file datar +
+preview + editor inline menumpuk). Minta dirombak jadi "Explorer".
+
+Perubahan (hanya `modules/mqtt/panel/panel-mqtt.py`, Python/API/DB/MQTT
+tidak disentuh):
+- Tombol toggle "File" → **"Explorer"** (ikon SVG panel tetap).
+- Isi Explorer: menu **Details**, **File**, **Anggota** (dirender JS,
+  masing-masing ikon SVG + chevron kanan).
+- Drill-down: klik menu → layar menu geser ke kiri, halaman muncul;
+  tombol kembali di kiri atas (**panah kiri SVG + "Kembali"**) mengembalikan
+  ke menu (geser balik). Berlaku sama untuk ketiga menu. Status halaman
+  tidak di-reset oleh refresh() 5 detik (halaman File tidak di-render ulang
+  supaya folder yang dibuka tidak menutup sendiri).
+- **Details**: nama, tujuan, deskripsi, hasil yang diharapkan, lead,
+  anggota, tanggal dibuat (dari API brief/grup).
+- **File**: tree folder bersama dari path API list file — folder ikon folder
+  SVG + file ikon file SVG + nama (+ ukuran). Klik folder buka/tutup
+  (chevron berputar, status buka tersimpan di `openFolders` sehingga
+  bertahan saat tree di-render ulang).
+- **Klik file → popup (modal)**: isi file + tombol **ikon pensil SVG +
+  "Edit"**. Klik Edit → textarea + tombol berubah jadi **ikon disk SVG +
+  "Simpan"**. Simpan → tulis via API file yang sudah ada → kembali ke mode
+  lihat (tombol kembali Edit) + tree disegarkan. Simpan gagal → pesan
+  error tampil, tetap di mode edit. Popup punya tombol tutup + klik overlay
+  + Escape.
+- **Anggota**: daftar anggota (nama), badge **"Lead"** untuk anggota
+  pertama, status Online/Offline dari presence `/api/muses`.
+- Preview + editor file inline di kolom panel DIHAPUS (digantikan popup).
+  Layout dua kolom, toggle collapse, localStorage (`wgm_files`), drawer
+  mobile tetap dipertahankan.
+
+Verifikasi (2 Des ~22:40 WIB):
+- `python3 -m py_compile` lolos; `node --check` JS yang diekstrak dari PAGE
+  lolos; HTML seimbang (parser: 0 error, 0 tag tak tertutup); semua id kunci
+  1x; toggle berisi "Explorer" (bukan "File"); tombol Kembali ada.
+- Uji fungsional state machine (node, stub DOM minimal, kode asli panel,
+  `/tmp/test-explorer.js`): **44 assert lolos, 0 gagal** — menu 3 item,
+  drill-down + kembali untuk ketiga menu, tree folder buka/tutup (2x),
+  popup buka → Edit → Simpan sukses (API dipanggil dengan path+content
+  benar) → Simpan gagal (tetap edit + pesan error), tutup popup, chat 1:1
+  tidak rusak (tombol Explorer disembunyikan, panel tertutup).
+- Deploy: backup live dulu di `/root/wguard-mqtt-backup-20261202-1531/`,
+  scp file baru, `systemctl restart wguard-mqtt-panel` → active, `/login`
+  HTTP 200, md5 live `e48fa774596cd92f9f798bb647e1315b` sama persis dengan
+  file lokal, listener tetap hanya 127.0.0.1:8090 + 10.200.200.1:8090,
+  root tanpa login tetap 302, client Muse A hidup (pid 27570).
+- Grup live `grp-2c6bbe7c` TIDAK disentuh: 1 grup, 62 pesan grup saat cek
+  akhir (naik dari 57 — tim masih aktif berdiskusi), folder bersama hanya
+  berisi grup itu. Tidak ada pesan tes ke grup itu, tidak perlu grup tes
+  (layout HTML/JS statis).
+
+Yang BELUM terverifikasi (butuh Wahyu klik di browser/HP sungguhan): rasa
+animasi geser menu, tampilan popup + tree persis di layarnya.
+
+## Perbaikan scroll log — tidak ditarik ke bawah saat baca ke atas (2 Des 2026 ~22:39–22:45 WIB)
+
+Laporan Wahyu 2 Des ~22:39: scroll ke atas untuk baca pesan lama, selang
+beberapa detik tampilan balik lagi ke bawah sendiri.
+
+Penyebab: `loadLog()` jalan tiap 3 detik (`setInterval(loadLog,3000)`) dan
+tiap kali me-render ulang seluruh `#log` (`innerHTML=''`) lalu memaksa
+`log.scrollTop=log.scrollHeight` tanpa peduli posisi scroll pengguna —
+di kedua jalur (grup dan 1:1). `refresh()` (5 detik) tidak menyentuh `#log`.
+
+Perbaikan (hanya `modules/mqtt/panel/panel-mqtt.py`, di dalam string PAGE):
+- Scroll otomatis ke bawah HANYA bila: muat pertama/ganti chat
+  (`sel` berubah sejak render terakhir), pengguna sudah di dekat bawah
+  (jarak <=100px), atau sesudah mengirim sendiri (`loadLog(true)` di
+  `send()`/`sendBroadcast()`).
+- Kalau pengguna sedang baca ke atas: posisi `scrollTop` disimpan dan
+  dikembalikan sesudah rebuild; flag pesan-baru-di-bawah dipertahankan
+  sampai pengguna kembali ke bawah.
+- Tombol "Pesan baru" (ikon panah bawah SVG + teks, di atas kotak input,
+  tampil hanya bila ada pesan baru di bawah): klik → scroll ke bawah +
+  tombol hilang. Scroll manual ke bawah juga menyembunyikan tombol
+  (listener `scroll` pada `#log`).
+- Layout dua kolom, Explorer, toggle collapse, localStorage, drawer
+  mobile tidak berubah.
+
+Verifikasi (2 Des ~22:41–22:45 WIB):
+- `python3 -m py_compile` lolos; `node --check` JS yang diekstrak dari PAGE
+  lolos; HTML seimbang (parser: 0 error, 0 tag tak tertutup); id
+  `newMsgBtn` 1x; teks "Pesan baru" ada; `jumpToBottom` 2 referensi;
+  `loadLog(true)` 2 (send + sendBroadcast).
+- Uji fungsional state machine (node, stub DOM minimal, kode asli panel,
+  `/tmp/test-scroll.js`): **18 assert lolos, 0 gagal** — muat pertama
+  (1:1 + grup) ke bawah; di atas + pesan baru → posisi tetap + tombol
+  muncul; refresh tanpa pesan baru → posisi & tombol tetap; dekat bawah
+  (50px) + pesan baru → ke bawah; klik tombol → ke bawah + tombol hilang;
+  kirim sendiri saat di atas → ke bawah; scroll manual ke bawah → tombol
+  hilang; ganti chat → ke bawah.
+- Deploy: backup live dulu di `/root/wguard-mqtt-backup-20261202-2241/`,
+  scp file baru, `systemctl restart wguard-mqtt-panel` → active, `/login`
+  HTTP 200, md5 live `35c8f66297c0cd045afbc8a2385d7bca` sama persis dengan
+  file lokal, listener tetap hanya 127.0.0.1:8090 + 10.200.200.1:8090,
+  root tanpa login tetap 302, mosquitto active, client Muse A hidup
+  (pid 2054, connected 22:36:10 WIB).
+- Grup live `grp-2c6bbe7c` TIDAK disentuh: tidak ada pesan tes ke grup
+  itu, tidak perlu grup tes (bug scroll diverifikasi lewat tes state
+  machine JS).
+
+Yang BELUM terverifikasi (butuh Wahyu scroll di browser/HP sungguhan):
+rasa scroll persis di layarnya.
+
+Status repo: working tree berisi perbaikan msg_id + Explorer + scroll ini,
+BELUM ter-commit — push sekaligus dilakukan parent (README tidak disentuh).

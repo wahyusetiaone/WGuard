@@ -14,6 +14,11 @@ menerimanya, dengan "sender" = id Muse ini. Worker WAJIB menyertakan
 anggota lain (dan client mereka) mendapat konteks grup yang sama.
 Tanpa "group_id", perilaku 1:1 seperti biasa (topik .../out).
 
+msg_id balasan SELALU dibuat di sini (uuid fresh tiap publish) dan
+"sender"/"from" dipaksa ke identitas lokal — JANGAN mengarang msg_id di
+payload (worker pernah menyalin msg_id pesan yang dibalas, tabrakan
+reply-3f7a91c2d8e4, 2 Des 2026).
+
 Identitas (MUSE_ID): dari environment, lalu dari file muse-id yang
 ditulis install.sh di ~/wguard-mqtt/muse-id. Tidak ada
 default muse-a — Muse lain harus punya identitasnya sendiri.
@@ -26,6 +31,7 @@ import argparse
 import json
 import os
 import sys
+import uuid
 
 import paho.mqtt.client as mqtt
 
@@ -60,6 +66,13 @@ def main():
 
     with open(args.payload_file) as f:
         payload = json.load(f)
+    # msg_id + sender SELALU dibuat/dipaksa di sini (kode), bukan dari teks
+    # worker: worker pernah menyalin msg_id pesan yang dibalas (tabrakan
+    # reply-3f7a91c2d8e4, 2 Des 2026) — tabrakan 48-bit acak praktis
+    # mustahil, jadi yang tersalin pasti dari pesan masuk.
+    payload["msg_id"] = "reply-" + uuid.uuid4().hex[:12]
+    payload["sender"] = muse_id
+    payload["from"] = muse_id
     with open(args.cred) as f:
         cred = json.load(f)
     user = cred.get("user", "wguard-mqtt")
@@ -80,8 +93,6 @@ def main():
         if not group_id.startswith("grp-") or "/" in group_id or ".." in group_id:
             print(f"group_id tidak valid: {group_id!r}", file=sys.stderr)
             return 1
-        payload.setdefault("sender", muse_id)
-        payload.setdefault("from", muse_id)
         topic = f"wguard-mqtt/group/{group_id}/in"
     else:
         topic = f"wguard-mqtt/{muse_id}/out"

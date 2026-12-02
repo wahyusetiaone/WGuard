@@ -489,9 +489,40 @@ border-bottom:1px solid #222;border-left:3px solid transparent}
 #chatMain{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0}
 /* Panel file bersama di kanan tampilan grup: collapsible, chat selalu kelihatan */
 #groupInfo{display:none;flex:none;width:320px;flex-direction:column;min-height:0;
-border:1px solid #333;border-radius:8px;padding:10px 12px;background:#1c1c1c;overflow:auto}
+border:1px solid #333;border-radius:8px;padding:10px 12px;background:#1c1c1c;overflow:hidden}
 #groupInfo.open{display:flex}
-#groupFiles{max-height:240px;overflow:auto}
+/* Explorer: menu + halaman drill-down (geser kiri), konten scroll sendiri */
+#explorer{position:relative;flex:1;min-height:0;overflow:hidden;margin-top:6px}
+.expScreen{position:absolute;inset:0;overflow-y:auto;transition:transform .25s ease}
+#expMenu{transform:translateX(0)}
+#expView{transform:translateX(100%)}
+#explorer.page #expMenu{transform:translateX(-100%)}
+#explorer.page #expView{transform:translateX(0)}
+.expRow{display:flex;gap:10px;align-items:center;padding:12px 8px;cursor:pointer;
+border-bottom:1px solid #222;font-size:14px}
+.expRow:hover{background:#222}
+.expRow .chev{margin-left:auto;color:#999;display:flex}
+.expBack{display:flex;align-items:center;gap:6px;background:none;border:0;color:#ccc;
+cursor:pointer;padding:8px 4px;font-size:14px}
+.expBack:hover{color:#fff}
+.expPage{display:none}
+.expPage.on{display:block}
+.expPage h4{margin:10px 0 6px;font-size:13px;color:#999;text-transform:uppercase;letter-spacing:1px}
+.kv{font-size:13px;color:#ccc;line-height:1.7}
+.kv b{color:#eee}
+.treeRow{display:flex;gap:8px;align-items:center;padding:5px 4px;cursor:pointer;
+font-size:13px;border-radius:4px}
+.treeRow:hover{background:#222}
+.treeRow .tnm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.treeRow .tsz{margin-left:auto;color:#999;font-size:11px;flex:none}
+.treeRow .tchev{flex:none;color:#999;display:flex;transition:transform .2s ease}
+.treeRow.open .tchev{transform:rotate(90deg)}
+.treeKids{margin-left:16px}
+.leadBadge{display:inline-block;background:#eee;color:#111;font-size:11px;font-weight:700;
+border-radius:4px;padding:1px 6px;margin-left:6px}
+#fileModalView{white-space:pre-wrap;word-break:break-word;background:#000;border:1px solid #333;
+border-radius:8px;padding:10px;max-height:50vh;overflow:auto;font-size:13px;margin:10px 0}
+#fileModalEdit{width:100%;min-height:50vh;font-family:monospace}
 .filesHead{display:flex;align-items:center;justify-content:space-between;flex:none;
 font-size:13px;font-weight:700;color:#ccc;margin-bottom:6px}
 .filesHead button{background:none;border:0;color:#999;cursor:pointer;padding:6px;display:flex}
@@ -503,6 +534,9 @@ text-align:left;display:flex;align-items:center;gap:8px}
 #chatHead .st{font-size:13px;color:#bbb}
 #log{flex:1;overflow:auto;background:#000;border:1px solid #333;
 border-radius:8px;padding:12px;margin:0 0 10px;min-height:0}
+#newMsgBtn{display:none;align-self:center;align-items:center;gap:6px;margin:0 0 8px;
+padding:6px 12px;font-size:13px;background:#222;color:#eee;border:1px solid #666;border-radius:999px}
+#newMsgBtn.show{display:inline-flex}
 @media(max-width:700px){
 header{padding:10px 12px}header .sub{display:none}
 .chat{padding:12px}
@@ -575,23 +609,25 @@ padding:20px;width:100%;max-width:360px}
 <div id="overlay" onclick="closeDrawers()"></div>
 <aside id="side"><div class="sideHead"><h3>Muse</h3><button id="sideClose" onclick="closeDrawer()" aria-label="Tutup daftar Muse"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div><div id="list"></div><h3>Grup</h3><div id="glist"></div><div style="padding:12px 14px"><button class="ghost" style="width:100%" onclick="openGroupModal()">+ Buat grup</button></div></aside>
 <section class="chat" id="chat">
-<div id="chatHead"><div class="headMain"><button id="musePicker" onclick="openDrawer()" title="Pilih Muse"><span id="chatTitle">Chat</span><svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg></button><div class="st" id="chatStatus"></div></div><button id="filesToggle" class="ghost" onclick="toggleFilesPanel()" aria-label="Tampilkan atau sembunyikan panel file" title="Tampilkan panel file"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/></svg><span>File</span></button></div>
+<div id="chatHead"><div class="headMain"><button id="musePicker" onclick="openDrawer()" title="Pilih Muse"><span id="chatTitle">Chat</span><svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg></button><div class="st" id="chatStatus"></div></div><button id="filesToggle" class="ghost" onclick="toggleFilesPanel()" aria-label="Tampilkan atau sembunyikan Explorer" title="Tampilkan Explorer"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/></svg><span>Explorer</span></button></div>
 <div id="chatBody">
 <div id="chatMain">
 <div id="log"></div>
+<button id="newMsgBtn" onclick="jumpToBottom()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12l7 7 7-7"/></svg><span>Pesan baru</span></button>
 <div class="row"><textarea id="inp" rows="1" placeholder="Tulis pesan ke Muse ini..." autocomplete="off"></textarea>
 <button id="sendBtn" class="sendbtn" aria-label="Kirim" title="Kirim (tahan untuk Broadcast)"><svg class="ic-send" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg><svg class="ic-bc" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2"/><path d="M4.93 19.07a10 10 0 0 1 0-14.14"/><path d="M7.76 16.24a6 6 0 0 1 0-8.49"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg></button></div>
 </div>
-<aside id="groupInfo" aria-label="File bersama">
-<div class="filesHead"><span>File bersama</span><button id="filesClose" onclick="setFilesOpen(false)" aria-label="Tutup panel file"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
-<div id="groupBrief" style="font-size:13px;color:#ccc;line-height:1.6"></div>
-<div id="groupFiles" style="margin-top:8px;font-size:13px"></div>
-<pre id="fileView" style="display:none;white-space:pre-wrap;word-break:break-word;background:#000;border:1px solid #333;border-radius:8px;padding:10px;max-height:200px;overflow:auto;font-size:13px"></pre>
-<div style="display:flex;gap:6px;margin-top:8px">
-<input id="fileName" placeholder="nama file, mis. spek.md" style="flex:1">
-<button class="ghost" onclick="saveGroupFile()">Simpan file</button>
+<aside id="groupInfo" aria-label="Explorer">
+<div class="filesHead"><span>Explorer</span><button id="filesClose" onclick="setFilesOpen(false)" aria-label="Tutup Explorer"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+<div id="explorer">
+<div class="expScreen" id="expMenu"></div>
+<div class="expScreen" id="expView">
+<button class="expBack" onclick="expBack()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 6l-6 6 6 6"/></svg><span>Kembali</span></button>
+<div class="expPage" id="expDetails"></div>
+<div class="expPage" id="expFiles"></div>
+<div class="expPage" id="expMembers"></div>
 </div>
-<textarea id="fileContent" rows="3" placeholder="Isi file teks..." style="width:100%;margin-top:6px"></textarea>
+</div>
 </aside>
 </div>
 </section>
@@ -626,6 +662,17 @@ padding:20px;width:100%;max-width:360px}
 <div class="actions"><button class="ghost" onclick="closeGroupModal()">Batal</button>
 <button onclick="submitGroup()">Buat grup</button></div>
 </div></div>
+<div class="modal" id="fileModal"><div class="box" style="max-width:640px">
+<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+<h3 id="fileModalTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">file</h3>
+<button class="ghost" onclick="closeFileModal()" aria-label="Tutup" style="flex:none;padding:8px;display:flex"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+</div>
+<pre id="fileModalView"></pre>
+<textarea id="fileModalEdit" style="display:none"></textarea>
+<p class="err" id="fileModalErr"></p>
+<div class="actions"><button class="ghost" onclick="closeFileModal()">Tutup</button>
+<button id="fileModalEditBtn" onclick="toggleFileEdit()" style="display:flex;align-items:center;gap:6px;justify-content:center"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg><span>Edit</span></button></div>
+</div></div>
 <script>
 async function api(p,o){const r=await fetch(p,o);if(!r.ok)throw new Error(r.status);return r.json();}
 // Pilihan chat bertahan saat refresh: hash URL diutamakan, lalu localStorage.
@@ -642,6 +689,12 @@ function saveSel(id){
 }
 let sel=storedSel();
 let groups=[];
+let currentGroup=null;   // objek grup aktif (diisi refresh)
+let musePresence={};     // id Muse -> {online, last_seen} (diisi refresh)
+let expPage=null;        // halaman Explorer yang dibuka: details/files/members
+let expFilesCache=null;  // daftar file terakhir dari API
+let openFolders=new Set(); // path folder yang sedang dibuka di tree File
+let fileModalGid=null, fileModalPath=null, fileModalEditing=false;
 async function refresh(){
   const d=await api('/api/muses');
   document.getElementById('mqtt').textContent='MQTT: '+(d.mqtt?'tersambung':'PUTUS');
@@ -682,17 +735,23 @@ async function refresh(){
   });
   const cur=muses.find(m=>m.id===sel);
   const inpEl=document.getElementById('inp');
+  musePresence={};
+  muses.forEach(m=>{musePresence[m.id]={online:m.online,last_seen:m.last_seen};});
   if(cur){
+    currentGroup=null;
     document.getElementById('chatTitle').textContent='Chat — '+cur.name;
     document.getElementById('chatStatus').textContent=(cur.online?'Online':'Offline')+' • '+cur.ip+' • Terakhir terlihat: '+(cur.last_seen||'-');
     inpEl.placeholder='Tulis pesan ke Muse ini...';
   } else if(isGroup){
     const g=groups.find(x=>x.id===gsel);
     if(g){
+      currentGroup=g;
       document.getElementById('chatTitle').textContent='Grup — '+g.name;
       document.getElementById('chatStatus').textContent='Anggota: '+g.members.join(', ')+' • Lead: '+(g.members[0]||'-');
-      showGroupInfo(g);
+      renderExplorerCurrent();
       inpEl.placeholder='Tulis pesan ke grup ini...';
+    } else {
+      currentGroup=null;
     }
   }
   applyFilesPanel();
@@ -733,7 +792,7 @@ function applyFilesPanel(){
   const open=isGroup&&filesOpen;
   panel.classList.toggle('open',open);
   tg.classList.toggle('on',open);
-  tg.title=open?'Sembunyikan panel file':'Tampilkan panel file';
+  tg.title=open?'Sembunyikan Explorer':'Tampilkan Explorer';
   if(open&&narrow)ov.classList.add('show');
   else if(!document.getElementById('side').classList.contains('open'))ov.classList.remove('show');
 }
@@ -747,7 +806,7 @@ window.addEventListener('resize',()=>{
     if(narrow)filesOpen=false;else filesOpen=filesOpenStored();
     applyFilesPanel();}
 });
-document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeDrawer();closeFilesDrawer();closeUserMenu();closePwModal();closeGroupModal();}});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeDrawer();closeFilesDrawer();closeUserMenu();closePwModal();closeGroupModal();closeFileModal();}});
 function toggleUserMenu(e){
   e.stopPropagation();
   document.getElementById('userMenu').classList.toggle('open');
@@ -770,6 +829,7 @@ function openPwModal(){
 function closePwModal(){document.getElementById('pwModal').classList.remove('open');}
 document.getElementById('pwModal').addEventListener('click',e=>{if(e.target.id==='pwModal')closePwModal();});
 document.getElementById('groupModal').addEventListener('click',e=>{if(e.target.id==='groupModal')closeGroupModal();});
+document.getElementById('fileModal').addEventListener('click',e=>{if(e.target.id==='fileModal')closeFileModal();});
 async function submitPw(){
   const err=document.getElementById('pwErr');
   const cur=document.getElementById('pwCur').value;
@@ -789,16 +849,24 @@ async function openChat(id,name){
   saveSel(id);
   document.getElementById('chatTitle').textContent='Chat — '+name;
   closeDrawer();
+  closeFileModal();
   await loadLog();refresh();
 }
 async function openGroup(id){
   saveSel('group:'+id);
   closeDrawer();
-  document.getElementById('fileView').style.display='none';
-  await loadGroupFiles(id);
+  closeFileModal();
+  expBack();
   await loadLog();refresh();
 }
 const MUSE_NAMES={'muse-a':'Muse A','muse-b':'Muse B','muse-c':'Muse C','muse-d':'Muse D','muse-e':'Muse E'};
+const SVG_INFO='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><line x1="12" y1="11" x2="12" y2="16"/><circle cx="12" cy="8" r="0.5" fill="currentColor"/></svg>';
+const SVG_FOLDER='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>';
+const SVG_FILE='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M13 2v7h7"/></svg>';
+const SVG_CHEVRON='<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 6l6 6-6 6"/></svg>';
+const SVG_USERS='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.5 3-5.5 6.5-5.5s6.5 2 6.5 5.5"/><circle cx="17" cy="9" r="2.5"/><path d="M16 14.6c2.8.3 5 2 5 4.4"/></svg>';
+const SVG_PENCIL='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>';
+const SVG_DISK='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/></svg>';
 function openGroupModal(){
   const box=document.getElementById('gMembers');box.innerHTML='';
   Object.keys(MUSE_NAMES).forEach(id=>{
@@ -833,46 +901,212 @@ async function submitGroup(){
     closeGroupModal();await refresh();openGroup(d.group.id);
   }catch(e){err.textContent='Tidak bisa terhubung ke panel.';}
 }
-function showGroupInfo(g){
-  const b=document.getElementById('groupBrief');
-  b.innerHTML='';
-  [['Tujuan',g.goal],['Deskripsi',g.description||'-'],['Hasil yang diharapkan',g.expected_result||'-'],['Anggota',g.members.join(', ')],['Lead',g.members[0]||'-']].forEach(([k,v])=>{
-    const div=document.createElement('div');div.textContent=k+': '+v;b.appendChild(div);
+// ---------- Explorer (panel kanan tampilan grup) ----------
+// Menu (Details / File / Anggota) dirender JS supaya drill-down,
+// tree, dan popup bisa diuji. Klik menu -> layar menu geser ke kiri,
+// halaman muncul; tombol "Kembali" di kiri atas mengembalikan ke menu.
+function renderExpMenu(){
+  const box=document.getElementById('expMenu');box.innerHTML='';
+  [['details','Details',SVG_INFO],['files','File',SVG_FOLDER],['members','Anggota',SVG_USERS]].forEach(([page,label,icon])=>{
+    const row=document.createElement('div');row.className='expRow';
+    const ic=document.createElement('span');ic.innerHTML=icon;ic.style.display='flex';row.appendChild(ic);
+    const nm=document.createElement('span');nm.textContent=label;row.appendChild(nm);
+    const ch=document.createElement('span');ch.className='chev';ch.innerHTML=SVG_CHEVRON;row.appendChild(ch);
+    row.onclick=()=>expOpen(page);
+    box.appendChild(row);
   });
 }
-async function loadGroupFiles(gid){
+function expOpen(page){
+  expPage=page;
+  document.getElementById('explorer').classList.add('page');
+  document.getElementById('expDetails').classList.toggle('on',page==='details');
+  document.getElementById('expFiles').classList.toggle('on',page==='files');
+  document.getElementById('expMembers').classList.toggle('on',page==='members');
+  if(page==='details')renderExpDetails();
+  else if(page==='files')loadExpFiles();
+  else if(page==='members')renderExpMembers();
+}
+function expBack(){
+  expPage=null;
+  document.getElementById('explorer').classList.remove('page');
+}
+function renderExplorerCurrent(){
+  // Dipanggil refresh() tiap 5 detik: segarkan halaman yang sedang
+  // dibuka tanpa menggeser pengguna kembali ke menu. Halaman File
+  // tidak di-render ulang di sini supaya folder yang dibuka tidak
+  // menutup sendiri; tree disegarkan saat dibuka atau sesudah simpan.
+  if(!currentGroup)return;
+  if(expPage==='details')renderExpDetails();
+  else if(expPage==='members')renderExpMembers();
+}
+function renderExpDetails(){
+  const g=currentGroup;if(!g)return;
+  const box=document.getElementById('expDetails');box.innerHTML='';
+  const h=document.createElement('h4');h.textContent='Details';box.appendChild(h);
+  [['Nama',g.name],['Tujuan',g.goal],['Deskripsi',g.description||'-'],
+   ['Hasil yang diharapkan',g.expected_result||'-'],
+   ['Lead',MUSE_NAMES[g.members[0]]||g.members[0]||'-'],
+   ['Anggota',g.members.map(m=>MUSE_NAMES[m]||m).join(', ')],
+   ['Dibuat',g.created_at?new Date(g.created_at*1000).toLocaleString('id-ID'):'-']
+  ].forEach(([k,v])=>{
+    const div=document.createElement('div');div.className='kv';
+    const b=document.createElement('b');b.textContent=k+': ';
+    div.appendChild(b);div.appendChild(document.createTextNode(v));
+    box.appendChild(div);
+  });
+}
+function renderExpMembers(){
+  const g=currentGroup;if(!g)return;
+  const box=document.getElementById('expMembers');box.innerHTML='';
+  const h=document.createElement('h4');h.textContent='Anggota ('+g.members.length+')';box.appendChild(h);
+  g.members.forEach(id=>{
+    const row=document.createElement('div');row.className='expRow';row.style.cursor='default';
+    const dot=document.createElement('span');
+    const on=musePresence[id]&&musePresence[id].online;
+    dot.className='dot '+(on?'on':'off');
+    row.appendChild(dot);
+    const nm=document.createElement('span');nm.textContent=MUSE_NAMES[id]||id;row.appendChild(nm);
+    if(id===g.members[0]){
+      const badge=document.createElement('span');badge.className='leadBadge';badge.textContent='Lead';row.appendChild(badge);
+    }
+    const st=document.createElement('span');st.style.cssText='margin-left:auto;color:#999;font-size:12px';
+    st.textContent=on?'Online':'Offline';row.appendChild(st);
+    box.appendChild(row);
+  });
+}
+function buildFileTree(files){
+  const root={name:'',path:'',kids:{},files:[]};
+  (files||[]).forEach(f=>{
+    const parts=f.path.split('/');
+    let node=root;
+    for(let i=0;i<parts.length-1;i++){
+      const p=parts.slice(0,i+1).join('/');
+      if(!node.kids[parts[i]])node.kids[parts[i]]={name:parts[i],path:p,kids:{},files:[]};
+      node=node.kids[parts[i]];
+    }
+    node.files.push({name:parts[parts.length-1],path:f.path,size:f.size});
+  });
+  return root;
+}
+function renderTreeNode(node,box){
+  Object.keys(node.kids).sort().forEach(name=>{
+    const dir=node.kids[name];
+    const isOpen=openFolders.has(dir.path);
+    const row=document.createElement('div');
+    row.className='treeRow'+(isOpen?' open':'');
+    const chev=document.createElement('span');chev.className='tchev';chev.innerHTML=SVG_CHEVRON;
+    row.appendChild(chev);
+    const ic=document.createElement('span');ic.innerHTML=SVG_FOLDER;ic.style.display='flex';row.appendChild(ic);
+    const nm=document.createElement('span');nm.className='tnm';nm.textContent=name;row.appendChild(nm);
+    const kids=document.createElement('div');kids.className='treeKids';
+    kids.style.display=isOpen?'block':'none';
+    row.onclick=()=>{if(openFolders.has(dir.path))openFolders.delete(dir.path);else openFolders.add(dir.path);renderExpFiles();};
+    box.appendChild(row);box.appendChild(kids);
+    renderTreeNode(dir,kids);
+  });
+  node.files.slice().sort((a,b)=>a.name.localeCompare(b.name)).forEach(f=>{
+    const row=document.createElement('div');row.className='treeRow';
+    const ic=document.createElement('span');ic.innerHTML=SVG_FILE;ic.style.display='flex';row.appendChild(ic);
+    const nm=document.createElement('span');nm.className='tnm';nm.textContent=f.name;row.appendChild(nm);
+    const sz=document.createElement('span');sz.className='tsz';sz.textContent='('+f.size+' B)';row.appendChild(sz);
+    row.onclick=()=>openFileModal(f.path);
+    box.appendChild(row);
+  });
+}
+async function loadExpFiles(){
+  if(!currentGroup)return;
   try{
-    const d=await api('/api/groups/'+gid+'/files');
-    const box=document.getElementById('groupFiles');box.innerHTML='';
-    const title=document.createElement('div');title.textContent='File bersama ('+d.files.length+'):';
-    box.appendChild(title);
-    d.files.forEach(f=>{
-      const a=document.createElement('a');a.href='#';a.style.cssText='display:block;color:#eee;font-size:13px;padding:2px 0';
-      a.textContent=f.path+' ('+f.size+' B)';
-      a.onclick=async e=>{e.preventDefault();
-        const r=await fetch('/api/groups/'+gid+'/files/'+f.path.split('/').map(encodeURIComponent).join('/'));
-        const t=await r.text();
-        const v=document.getElementById('fileView');v.style.display='block';v.textContent=t;};
-      box.appendChild(a);
-    });
+    const d=await api('/api/groups/'+currentGroup.id+'/files');
+    expFilesCache=d.files||[];
+    renderExpFiles();
   }catch(e){}
 }
-async function saveGroupFile(){
-  if(!sel||sel.indexOf('group:')!==0)return;
-  const gid=sel.slice(6);
-  const path=document.getElementById('fileName').value.trim();
-  const content=document.getElementById('fileContent').value;
-  if(!path)return;
-  await api('/api/groups/'+gid+'/files',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path,content})});
-  document.getElementById('fileName').value='';document.getElementById('fileContent').value='';
-  await loadGroupFiles(gid);
+function renderExpFiles(){
+  const box=document.getElementById('expFiles');if(!box)return;
+  box.innerHTML='';
+  const h=document.createElement('h4');h.textContent='File bersama ('+(expFilesCache?expFilesCache.length:0)+')';box.appendChild(h);
+  if(!expFilesCache||!expFilesCache.length){
+    const em=document.createElement('div');em.className='kv';em.textContent='Belum ada file.';box.appendChild(em);return;
+  }
+  renderTreeNode(buildFileTree(expFilesCache),box);
 }
-async function loadLog(){
+// ---------- Popup file (lihat / edit / simpan) ----------
+function setFileEditMode(on){
+  fileModalEditing=on;
+  document.getElementById('fileModalView').style.display=on?'none':'block';
+  document.getElementById('fileModalEdit').style.display=on?'block':'none';
+  const b=document.getElementById('fileModalEditBtn');
+  b.innerHTML=(on?SVG_DISK:SVG_PENCIL)+'<span>'+(on?'Simpan':'Edit')+'</span>';
+}
+async function openFileModal(path){
+  if(!currentGroup)return;
+  fileModalGid=currentGroup.id;fileModalPath=path;
+  document.getElementById('fileModalErr').textContent='';
+  document.getElementById('fileModalTitle').textContent=path;
+  try{
+    const r=await fetch('/api/groups/'+fileModalGid+'/files/'+path.split('/').map(encodeURIComponent).join('/'));
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    const t=await r.text();
+    document.getElementById('fileModalView').textContent=t;
+    document.getElementById('fileModalEdit').value=t;
+  }catch(e){
+    document.getElementById('fileModalView').textContent='Tidak bisa membaca file.';
+    document.getElementById('fileModalEdit').value='';
+  }
+  setFileEditMode(false);
+  document.getElementById('fileModal').classList.add('open');
+}
+function closeFileModal(){
+  document.getElementById('fileModal').classList.remove('open');
+  fileModalEditing=false;fileModalPath=null;fileModalGid=null;
+}
+async function toggleFileEdit(){
+  if(!fileModalEditing){
+    setFileEditMode(true);
+    document.getElementById('fileModalEdit').focus();
+    return;
+  }
+  // Mode simpan: tulis lewat API; gagal -> pesan error, tetap di mode edit.
+  const content=document.getElementById('fileModalEdit').value;
+  const err=document.getElementById('fileModalErr');
+  err.textContent='';
+  try{
+    const r=await fetch('/api/groups/'+fileModalGid+'/files',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:fileModalPath,content})});
+    const d=await r.json();
+    if(!r.ok)throw new Error((d&&d.error)||('HTTP '+r.status));
+    document.getElementById('fileModalView').textContent=content;
+    setFileEditMode(false);
+    await loadExpFiles(); // segarkan ukuran file di tree
+  }catch(e){
+    err.textContent='Gagal menyimpan: '+(e.message||'tidak bisa terhubung ke panel.');
+  }
+}
+// Scroll log: otomatis ke bawah hanya saat muat pertama/ganti chat,
+// saat pengguna sudah di dekat bawah, atau sesudah mengirim sendiri.
+// Kalau pengguna sedang baca ke atas, posisi dipertahankan dan tombol
+// "Pesan baru" muncul saat ada pesan baru di bawah.
+const SCROLL_BOTTOM_TOL=100;
+let lastLogSel=null,logMsgCount=0,newBelow=false;
+function isNearBottom(el){return el.scrollHeight-el.scrollTop-el.clientHeight<=SCROLL_BOTTOM_TOL;}
+function showNewMsgBtn(on){document.getElementById('newMsgBtn').classList.toggle('show',!!on);}
+function jumpToBottom(){const log=document.getElementById('log');log.scrollTop=log.scrollHeight;newBelow=false;showNewMsgBtn(false);}
+async function loadLog(force){
   if(!sel)return;
+  const log=document.getElementById('log');
+  const wasNearBottom=isNearBottom(log);
+  const firstLoad=(sel!==lastLogSel);
+  const prevCount=logMsgCount;
+  const prevTop=log.scrollTop;
+  const done=()=>{
+    const newCount=log.childElementCount;
+    if(force||firstLoad||wasNearBottom){log.scrollTop=log.scrollHeight;newBelow=false;}
+    else{log.scrollTop=prevTop;if(newCount>prevCount)newBelow=true;}
+    logMsgCount=newCount;lastLogSel=sel;showNewMsgBtn(newBelow);
+  };
   if(sel.indexOf('group:')===0){
     const gid=sel.slice(6);
     const d=await api('/api/groups/'+gid+'/messages');
-    const log=document.getElementById('log');log.innerHTML='';
+    log.innerHTML='';
     d.messages.forEach(m=>{
       const el=document.createElement('div');
       el.className='msg '+(m.direction==='out'?'out':'in');
@@ -883,11 +1117,11 @@ async function loadLog(){
       el.appendChild(t);
       log.appendChild(el);
     });
-    log.scrollTop=log.scrollHeight;
+    done();
     return;
   }
   const d=await api('/api/chat/'+sel);
-  const log=document.getElementById('log');log.innerHTML='';
+  log.innerHTML='';
   d.messages.forEach(m=>{
     try{const p=JSON.parse(m.text);if(p&&p.ack==='received'&&p.msg_id)return;}catch(e){}
     const el=document.createElement('div');
@@ -903,7 +1137,7 @@ async function loadLog(){
     }
     log.appendChild(el);
   });
-  log.scrollTop=log.scrollHeight;
+  done();
 }
 const inp=document.getElementById('inp');
 const sendBtn=document.getElementById('sendBtn');
@@ -935,14 +1169,16 @@ async function send(){
   } else {
     await api('/api/chat/'+sel,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:v})});
   }
-  await loadLog();
+  await loadLog(true);
 }
 async function sendBroadcast(){
   const v=inp.value.trim();if(!v)return;
   inp.value='';autoGrow();setBcMode(false);
   await api('/api/broadcast',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:v})});
-  await loadLog();
+  await loadLog(true);
 }
+document.getElementById('log').addEventListener('scroll',()=>{const log=document.getElementById('log');if(isNearBottom(log)){newBelow=false;showNewMsgBtn(false);}});
+renderExpMenu();
 refresh();setInterval(refresh,5000);setInterval(loadLog,3000);
 </script></body></html>""".replace("__BOLT__", SVG_BOLT)
 

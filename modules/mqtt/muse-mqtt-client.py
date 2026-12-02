@@ -73,15 +73,44 @@ log.addHandler(console)
 
 
 def inbox_write(data):
-    """Tulis atomik: <msg-id>.json.tmp -> <msg-id>.json (rename)."""
+    """Tulis atomik: <msg-id>.json.tmp -> <msg-id>.json (rename).
+
+    Dedup QoS 1 hanya bila isi SAMA (sender+text+ts sama = redelivery
+    broker). Kalau file sudah ada tapi isinya BERBEDA, itu tabrakan
+    msg_id (pernah terjadi 2 Des 2026: dua Muse kirim msg_id sama) —
+    tulis ke <msg-id>-c<n>.json supaya pesan kedua tidak hilang diam-diam.
+    """
     msg_id = data.get("msg_id") or ("msg-" + uuid.uuid4().hex[:12])
     data["msg_id"] = msg_id
     data["received_at"] = time.time()
     data["muse_id"] = MUSE_ID
-    tmp = os.path.join(INBOX_DIR, msg_id + ".json.tmp")
     final = os.path.join(INBOX_DIR, msg_id + ".json")
     if os.path.exists(final):
-        return final, False  # sudah pernah diterima (QoS 1 duplikat) — jangan proses 2x
+        try:
+            with open(final) as f:
+                old = json.load(f)
+        except (OSError, ValueError):
+            old = {}
+        same = ((old.get("sender") or "") == (data.get("sender") or "") and
+                (old.get("text") or "") == (data.get("text") or "") and
+                (old.get("ts") or 0) == (data.get("ts") or 0))
+        if same:
+            return final, False  # redelivery QoS 1 — jangan proses 2x
+        # Tabrakan msg_id: cari nama file bebas <msg-id>-c<n>.json
+        n = 2
+        while True:
+            alt_id = f"{msg_id}-c{n}"
+            alt = os.path.join(INBOX_DIR, alt_id + ".json")
+            if not os.path.exists(alt):
+                break
+            n += 1
+        log.warning("tabrakan msg_id %s (sender %s vs %s) — simpan sebagai %s",
+                    msg_id, data.get("sender"), old.get("sender"), alt_id)
+        data["orig_msg_id"] = msg_id
+        data["msg_id"] = alt_id
+        msg_id = alt_id
+        final = alt
+    tmp = os.path.join(INBOX_DIR, msg_id + ".json.tmp")
     with open(tmp, "w") as f:
         json.dump(data, f, ensure_ascii=False)
     os.replace(tmp, final)
