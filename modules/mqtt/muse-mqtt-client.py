@@ -28,11 +28,16 @@ Perilaku:
 - Survive VM recycle: file ini + config tinggal di ~/workspace
   (persisten), dijalankan ulang oleh supervise.sh (lihat install.sh modul ini).
 """
+import base64
+import http.client
 import json
 import logging
 import os
+import socket
 import sys
+import threading
 import time
+import urllib.parse
 import uuid
 
 import paho.mqtt.client as mqtt
@@ -47,6 +52,8 @@ BASE_DIR = os.environ.get("WGUARD_MQTT_DIR", os.path.expanduser("~/wguard-mqtt")
 INBOX_DIR = os.path.join(BASE_DIR, "inbox")
 LOG_FILE = os.path.join(BASE_DIR, "client.log")
 TOPIC_PREFIX = "wguard-mqtt"
+MEDIA_MAX_BYTES = 25 * 1024 * 1024  # batas media 25 MB (sama dengan panel)
+PANEL_PORT = int(os.environ.get("WGUARD_MQTT_PANEL_PORT", "8090"))
 
 if not MUSE_ID:
     print("MUSE_ID wajib diisi (muse-a/b/c/d/e). Contoh: MUSE_ID=muse-b python3 muse-mqtt-client.py",
@@ -132,6 +139,86 @@ def on_disconnect(client, userdata, flags, rc, properties=None):
     log.warning("disconnected rc=%s — reconnect otomatis (backoff paho)", rc)
 
 
+def download_media(media_url, dest):
+    """Download file media dari panel via HTTP. Kembalikan (True, None)
+    atau (False, alasan). Hanya host panel yang diizinkan
+    (10.200.200.1:8090 atau 127.0.0.1:8090); ke tunnel pakai SOCKS5
+    wgtcp, ke localhost langsung. Auth: HTTP Basic kredensial MQTT."""
+    try:
+        u = urllib.parse.urlparse(media_url)
+        host = (u.hostname or "").lower()
+        port = u.port or 80
+        if u.scheme != "http" or host not in ("10.200.200.1", "127.0.0.1") \
+                or port != PANEL_PORT:
+            return False, "host media tidak diizinkan"
+        path = u.path or "/"
+        if u.query:
+            path += "?" + u.query
+        if host.startswith("10.200.200."):
+            import socks
+            sock = socks.socksocket()
+            sock.set_proxy(socks.PROXY_TYPE_SOCKS5, "127.0.0.1", 18000)
+            sock.settimeout(120)
+            sock.connect((host, port))
+        else:
+            sock = socket.create_connection((host, port), timeout=120)
+        conn = http.client.HTTPConnection(host, port, timeout=120)
+        conn.sock = sock
+        headers = {}
+        if MQTT_USER:
+            token = base64.b64encode(f"{MQTT_USER}:{MQTT_PASS}".encode()).decode()
+            headers["Authorization"] = "Basic " + token
+        conn.request("GET", path, headers=headers)
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return False, f"HTTP {resp.status}"
+        length = resp.getheader("Content-Length")
+        if length is not None and int(length) > MEDIA_MAX_BYTES:
+            return False, "file lebih dari 25 MB"
+        data = resp.read(MEDIA_MAX_BYTES + 1)
+        if len(data) > MEDIA_MAX_BYTES:
+            return False, "file lebih dari 25 MB"
+        tmp = dest + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, dest)
+        return True, None
+    except Exception as e:
+        return False, str(e)
+
+
+def _handle_media(client, data, is_group, t0):
+    """Download media lalu tulis inbox (dijalankan di thread latar supaya
+    loop MQTT tidak macet — file 25 MB di tunnel bisa ~20 dtk). Kalau
+    download gagal, pesan TETAP ditulis dengan download_error."""
+    try:
+        msg_id = data.get("msg_id") or ("msg-" + uuid.uuid4().hex[:12])
+        data["msg_id"] = msg_id
+        meta = data.get("meta") or {}
+        ext = os.path.splitext(meta.get("filename") or "")[1].lower()
+        ext = "".join(c for c in ext if c.isalnum())[:10]
+        dest = os.path.join(INBOX_DIR, msg_id + ("." + ext if ext else ".bin"))
+        ok, err = download_media(meta.get("media_url") or "", dest)
+        if ok:
+            data["local_path"] = dest
+            log.info("media %s di-download -> %s", msg_id, dest)
+        else:
+            data["download_error"] = err or "gagal download"
+            log.warning("media %s gagal download: %s", msg_id, err)
+        path, is_new = inbox_write(data)
+        latency_ms = (time.time() - t0) * 1000
+        log.info("recv media msg_id=%s new=%s inbox=%s %.1fms",
+                 data.get("msg_id"), is_new, path, latency_ms)
+        if not is_group:
+            ack = {"msg_id": data.get("msg_id"), "muse_id": MUSE_ID,
+                   "ack": "received", "inbox": os.path.basename(path),
+                   "ts": time.time()}
+            client.publish(f"{TOPIC_PREFIX}/{MUSE_ID}/out",
+                           json.dumps(ack, ensure_ascii=False), qos=1)
+    except Exception as e:
+        log.exception("gagal proses media %s: %s", data.get("msg_id"), e)
+
+
 def on_message(client, userdata, msg):
     t0 = time.time()
     try:
@@ -143,6 +230,8 @@ def on_message(client, userdata, msg):
         data.setdefault("topic", msg.topic)
         parts = msg.topic.split("/")
         is_group = len(parts) == 4 and parts[1] == "group" and parts[3] == "in"
+        meta = data.get("meta") if isinstance(data.get("meta"), dict) else None
+        msg_kind = (meta or {}).get("kind") or "text"
         if is_group:
             # Pesan grup: hanya untuk anggota (member list di payload).
             # Bukan anggota -> abaikan. Gema balasan sendiri -> abaikan.
@@ -154,9 +243,20 @@ def on_message(client, userdata, msg):
             sender = data.get("sender") or ""
             if sender == MUSE_ID:
                 return
+            if msg_kind == "vote":
+                # Suara polling dicatat panel; bukan untuk inbox Muse.
+                return
             data["kind"] = "group"
             data.setdefault("group_id", parts[2])
             data.setdefault("from", sender)
+        if msg_kind == "media" and meta:
+            # Download di thread latar; inbox ditulis sesudah download
+            # selesai (atau gagal) supaya worker hanya bangun bila file
+            # sudah siap (atau pesan sudah lengkap dengan catatannya).
+            threading.Thread(target=_handle_media,
+                             args=(client, data, is_group, t0),
+                             daemon=True).start()
+            return
         path, is_new = inbox_write(data)
         latency_ms = (time.time() - t0) * 1000
         log.info("recv topic=%s msg_id=%s new=%s inbox=%s %.1fms",
@@ -186,7 +286,6 @@ def heartbeat(client):
 
 
 def main():
-    import threading
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
                          client_id=f"wguard-mqtt-{MUSE_ID}")
     client.will_set(f"{TOPIC_PREFIX}/{MUSE_ID}/status", "offline", qos=1, retain=True)

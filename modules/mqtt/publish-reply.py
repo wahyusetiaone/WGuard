@@ -14,6 +14,11 @@ menerimanya, dengan "sender" = id Muse ini. Worker WAJIB menyertakan
 anggota lain (dan client mereka) mendapat konteks grup yang sama.
 Tanpa "group_id", perilaku 1:1 seperti biasa (topik .../out).
 
+Balasan MEDIA: kalau payload berisi "media_file" (path file lokal),
+file di-upload dulu ke panel (/api/upload, maks 25 MB) lalu balasan
+dikirim sebagai pesan media (meta dari hasil upload). Tanpa "text",
+caption diisi nama file.
+
 msg_id balasan SELALU dibuat di sini (uuid fresh tiap publish) dan
 "sender"/"from" dipaksa ke identitas lokal — JANGAN mengarang msg_id di
 payload (worker pernah menyalin msg_id pesan yang dibalas, tabrakan
@@ -28,12 +33,18 @@ direct ke 10.200.200.x diblokir sandbox VM (EPERM). Kredensial dibaca
 dari mqtt-cred.json (600), TIDAK pernah di-print atau di-log.
 """
 import argparse
+import base64
+import http.client
 import json
+import mimetypes
 import os
 import sys
 import uuid
 
 import paho.mqtt.client as mqtt
+
+MEDIA_MAX_BYTES = 25 * 1024 * 1024  # batas media 25 MB (sama dengan panel)
+PANEL_PORT = int(os.environ.get("WGUARD_MQTT_PANEL_PORT", "8090"))
 
 
 def resolve_muse_id():
@@ -51,6 +62,55 @@ def resolve_muse_id():
               file=sys.stderr)
         sys.exit(2)
     return muse_id
+
+
+def upload_media(path, host, user, pw):
+    """Upload file lokal ke panel (/api/upload) via HTTP. Kembalikan meta
+    media dari panel. Auth: HTTP Basic kredensial MQTT. Ke tunnel pakai
+    SOCKS5 wgtcp; host lain langsung. Raise ValueError/OSError bila gagal."""
+    size = os.path.getsize(path)
+    if size > MEDIA_MAX_BYTES:
+        raise ValueError(f"file lebih dari 25 MB ({size} byte)")
+    filename = os.path.basename(path)
+    mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    boundary = "----wguard-mqtt-" + uuid.uuid4().hex
+    with open(path, "rb") as f:
+        data = f.read()
+    head = (f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+            f"Content-Type: {mime}\r\n\r\n").encode()
+    tail = f"\r\n--{boundary}--\r\n".encode()
+    body = head + data + tail
+    if host.startswith("10.200.200."):
+        import socks
+        sock = socks.socksocket()
+        sock.set_proxy(socks.PROXY_TYPE_SOCKS5, "127.0.0.1", 18000)
+        sock.settimeout(120)
+        sock.connect((host, PANEL_PORT))
+    else:
+        import socket
+        sock = socket.create_connection((host, PANEL_PORT), timeout=120)
+    conn = http.client.HTTPConnection(host, PANEL_PORT, timeout=120)
+    conn.sock = sock
+    headers = {"Content-Type": f"multipart/form-data; boundary={boundary}",
+               "Content-Length": str(len(body))}
+    if user:
+        token = base64.b64encode(f"{user}:{pw}".encode()).decode()
+        headers["Authorization"] = "Basic " + token
+    conn.request("POST", "/api/upload", body=body, headers=headers)
+    resp = conn.getresponse()
+    raw = resp.read()
+    if resp.status != 200:
+        raise ValueError(f"upload gagal HTTP {resp.status}: "
+                         f"{raw.decode(errors='replace')[:200]}")
+    try:
+        d = json.loads(raw.decode())
+    except ValueError:
+        raise ValueError("upload: balasan panel bukan JSON")
+    media = d.get("media")
+    if not isinstance(media, dict):
+        raise ValueError("upload: balasan panel tidak berisi media")
+    return media
 
 
 def main():
@@ -77,6 +137,18 @@ def main():
         cred = json.load(f)
     user = cred.get("user", "wguard-mqtt")
     pw = cred.get("password", "")
+
+    # Media: upload dulu ke panel, lalu kirim sebagai pesan media.
+    media_file = payload.pop("media_file", None)
+    if media_file:
+        try:
+            meta = upload_media(media_file, args.host, user, pw)
+        except (OSError, ValueError) as e:
+            print(f"upload media gagal: {e}", file=sys.stderr)
+            return 1
+        payload["meta"] = meta
+        if not (payload.get("text") or "").strip():
+            payload["text"] = meta.get("filename", "")
 
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
                          client_id=f"wguard-mqtt-{muse_id}-pub")

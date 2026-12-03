@@ -35,10 +35,14 @@ Env (dipakai install-panel.sh / tes lokal):
   WGUARD_MQTT_LISTEN (default 10.200.200.1,127.0.0.1 — koma; tes lokal: 127.0.0.1),
   WGUARD_MQTT_PORT_HTTP (default 8090)
 """
+import base64
+import binascii
 import hashlib
 import hmac
 import html
+import io
 import json
+import mimetypes
 import os
 import secrets
 import sqlite3
@@ -73,6 +77,14 @@ DB_PATH = os.environ.get("WGUARD_MQTT_DB", "/var/www/wguard-mqtt/history.db")
 GROUPS_DIR = os.environ.get("WGUARD_MQTT_GROUPS_DIR", "/var/www/wguard-mqtt/groups")
 LISTEN_HOSTS = os.environ.get("WGUARD_MQTT_LISTEN", "10.200.200.1,127.0.0.1").split(",")
 HTTP_PORT = int(os.environ.get("WGUARD_MQTT_PORT_HTTP", "8090"))
+MEDIA_DIR = os.environ.get("WGUARD_MQTT_MEDIA_DIR", "/var/www/wguard-mqtt/media")
+MEDIA_MAX_BYTES = 25 * 1024 * 1024  # batas upload 25 MB per file
+MEDIA_BASE_URL = os.environ.get("WGUARD_MQTT_PANEL_URL", "http://10.200.200.1:8090")
+MEDIA_EXTS = {
+    "image": {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg"},
+    "video": {".mp4", ".webm", ".mov", ".mkv", ".avi"},
+    "audio": {".mp3", ".wav", ".ogg", ".oga", ".m4a", ".flac", ".opus"},
+}
 
 # --- state in-memory (diisi thread MQTT) ---
 status = {m["id"]: {"online": False, "last_seen": 0, "last_will": "unknown"} for m in MUSES}
@@ -146,6 +158,17 @@ def db():
     if "sender" not in cols:
         con.execute("ALTER TABLE messages ADD COLUMN sender TEXT")
         con.commit()
+    if "meta" not in cols:
+        con.execute("ALTER TABLE messages ADD COLUMN meta TEXT")
+        con.commit()
+    con.execute("""CREATE TABLE IF NOT EXISTS polls(
+        id TEXT PRIMARY KEY, group_id TEXT NOT NULL, question TEXT NOT NULL,
+        options TEXT NOT NULL, created_by TEXT NOT NULL,
+        created_at REAL NOT NULL, closed INTEGER NOT NULL DEFAULT 0)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS poll_votes(
+        poll_id TEXT NOT NULL, voter TEXT NOT NULL, option_index INTEGER NOT NULL,
+        ts REAL NOT NULL, PRIMARY KEY (poll_id, voter))""")
+    con.commit()
     con.execute("""CREATE TABLE IF NOT EXISTS groups(
         id TEXT PRIMARY KEY, name TEXT NOT NULL,
         members TEXT NOT NULL, goal TEXT NOT NULL DEFAULT '',
@@ -159,10 +182,28 @@ def db():
 DB = db()
 DB_LOCK = threading.Lock()
 
-def save_msg(muse_id, direction, text, msg_id=None, group_id=None, sender=None):
+def _meta_json(meta):
+    if not meta:
+        return None
+    try:
+        return json.dumps(meta, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return None
+
+def _meta_parse(raw):
+    if not raw:
+        return None
+    try:
+        d = json.loads(raw)
+        return d if isinstance(d, dict) else None
+    except (TypeError, ValueError):
+        return None
+
+def save_msg(muse_id, direction, text, msg_id=None, group_id=None, sender=None, meta=None):
     with DB_LOCK:
-        DB.execute("INSERT INTO messages(muse_id,direction,text,msg_id,ts,group_id,sender) VALUES(?,?,?,?,?,?,?)",
-                   (muse_id, direction, text, msg_id, time.time(), group_id, sender))
+        DB.execute("INSERT INTO messages(muse_id,direction,text,msg_id,ts,group_id,sender,meta) VALUES(?,?,?,?,?,?,?,?)",
+                   (muse_id, direction, text, msg_id, time.time(), group_id, sender,
+                    _meta_json(meta)))
         DB.commit()
 
 def mark_acked(muse_id, msg_id, ack_ts):
@@ -176,14 +217,14 @@ def mark_acked(muse_id, msg_id, ack_ts):
 def get_history(muse_id, limit=100):
     with DB_LOCK:
         rows = DB.execute(
-            "SELECT direction,text,ts,msg_id,ack_ts FROM messages WHERE muse_id=? ORDER BY ts ASC LIMIT ?",
+            "SELECT direction,text,ts,msg_id,ack_ts,meta FROM messages WHERE muse_id=? ORDER BY ts ASC LIMIT ?",
             (muse_id, limit)).fetchall()
     out = []
     for r in rows:
         if r[0] == "in" and is_ack_text(r[1]) is not None:
             continue  # lapis kedua: ack tak boleh jadi bubble, apa pun jalurnya
         out.append({"direction": r[0], "text": r[1], "ts": r[2], "msg_id": r[3],
-                    "ack_ts": r[4]})
+                    "ack_ts": r[4], "meta": _meta_parse(r[5])})
     return out
 
 # ---------- grup multi-Muse (generic) ----------
@@ -240,6 +281,8 @@ def create_group(name, members, goal, description, expected_result):
 def delete_group(gid):
     with DB_LOCK:
         DB.execute("DELETE FROM messages WHERE group_id=?", (gid,))
+        DB.execute("DELETE FROM poll_votes WHERE poll_id IN (SELECT id FROM polls WHERE group_id=?)", (gid,))
+        DB.execute("DELETE FROM polls WHERE group_id=?", (gid,))
         DB.execute("DELETE FROM groups WHERE id=?", (gid,))
         DB.commit()
     import shutil
@@ -248,10 +291,10 @@ def delete_group(gid):
 def get_group_history(gid, limit=200):
     with DB_LOCK:
         rows = DB.execute(
-            "SELECT direction,text,ts,msg_id,ack_ts,sender FROM messages "
+            "SELECT direction,text,ts,msg_id,ack_ts,sender,meta FROM messages "
             "WHERE group_id=? ORDER BY ts ASC LIMIT ?", (gid, limit)).fetchall()
     return [{"direction": r[0], "text": r[1], "ts": r[2], "msg_id": r[3],
-             "ack_ts": r[4], "sender": r[5]} for r in rows]
+             "ack_ts": r[4], "sender": r[5], "meta": _meta_parse(r[6])} for r in rows]
 
 def group_file_path(gid, rel):
     """Jalur file di dalam files/ grup; tolak traversal (../, absolut)."""
@@ -270,6 +313,212 @@ def list_group_files(gid):
             out.append({"path": os.path.relpath(full, root),
                         "size": os.path.getsize(full)})
     return out
+
+# ---------- media (gambar/video/audio) ----------
+# Media TIDAK dikirim biner lewat MQTT: file di-upload dulu ke panel
+# (HTTP, disimpan di MEDIA_DIR/<id>/), yang lewat MQTT hanya referensi
+# (meta: kind, media_url, media_path, filename, size, mime). Batas 25 MB.
+def media_kind_for(filename, mime):
+    """Kembalikan 'image'/'video'/'audio' atau None bila tidak didukung."""
+    ext = os.path.splitext(filename or "")[1].lower()
+    for kind, exts in MEDIA_EXTS.items():
+        if ext in exts:
+            return kind
+    mime = (mime or "").lower()
+    for kind in ("image", "video", "audio"):
+        if mime.startswith(kind + "/"):
+            return kind
+    return None
+
+# Peta MIME cadangan: mimetypes di Cloud D tidak kenal .wav/.mp4 (dan
+# curl -F mengirim application/octet-stream untuk keduanya), jadi
+# ekstensi yang didukung selalu punya MIME yang benar.
+MEDIA_MIME = {
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+    ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+    ".svg": "image/svg+xml",
+    ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska", ".avi": "video/x-msvideo",
+    ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg",
+    ".oga": "audio/ogg", ".m4a": "audio/mp4", ".flac": "audio/flac",
+    ".opus": "audio/opus",
+}
+
+def mime_for(filename, mime=""):
+    """MIME dari ekstensi (diutamakan untuk jenis yang didukung) atau
+    klaim pengirim bila spesifik; terakhir mimetypes / octet-stream."""
+    ext = os.path.splitext(filename or "")[1].lower()
+    if ext in MEDIA_MIME:
+        return MEDIA_MIME[ext]
+    if mime and mime != "application/octet-stream":
+        return mime
+    return mimetypes.guess_type(filename)[0] or "application/octet-stream"
+
+def safe_media_name(name):
+    name = os.path.basename(name or "file")
+    name = "".join(c for c in name if c.isalnum() or c in "._- ")
+    name = name.strip(" .") or "file"
+    return name[:120]
+
+def save_media_bytes(data, filename, mime):
+    """Simpan byte upload ke MEDIA_DIR/<id>/<nama-aman>.
+    Kembalikan (meta, None) bila sukses, (None, pesan_error) bila gagal."""
+    kind = media_kind_for(filename, mime)
+    if kind is None:
+        return None, "jenis file tidak didukung (hanya gambar, video, audio)"
+    if len(data) > MEDIA_MAX_BYTES:
+        return None, "file maksimal 25 MB"
+    mid = uuid.uuid4().hex[:12]
+    safe = safe_media_name(filename)
+    d = os.path.join(MEDIA_DIR, mid)
+    os.makedirs(d, exist_ok=True)
+    target = os.path.join(d, safe)
+    tmp = target + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, target)
+    meta = {"kind": "media", "media_kind": kind, "media_id": mid,
+            "filename": safe, "size": len(data),
+            "mime": mime_for(safe, mime),
+            "media_path": f"/media/{mid}/{safe}",
+            "media_url": f"{MEDIA_BASE_URL}/media/{mid}/{safe}"}
+    return meta, None
+
+def media_file_path(mid, filename):
+    """Jalur file media; tolak id/nama yang tidak valid (traversal)."""
+    if not isinstance(mid, str) or len(mid) != 12 \
+            or not all(c in "0123456789abcdef" for c in mid):
+        return None
+    if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
+        return None
+    base = os.path.realpath(os.path.join(MEDIA_DIR, mid))
+    target = os.path.realpath(os.path.join(base, filename))
+    if target != base and not target.startswith(base + os.sep):
+        return None
+    return target
+
+def valid_media_meta(meta):
+    """Validasi meta media dari pengirim (UI/panel API): meta harus
+    menunjuk file yang BENAR-BENAR ada di disk; kembalikan meta bersih
+    (ukuran/mime dari file, bukan dari klaim pengirim) atau None."""
+    if not isinstance(meta, dict) or meta.get("kind") != "media":
+        return None
+    mid = meta.get("media_id") or ""
+    fn = meta.get("filename") or ""
+    target = media_file_path(mid, fn)
+    if not target or not os.path.isfile(target):
+        return None
+    kind = media_kind_for(fn, meta.get("mime") or "")
+    if kind is None:
+        return None
+    return {"kind": "media", "media_kind": kind, "media_id": mid,
+            "filename": fn, "size": os.path.getsize(target),
+            "mime": mime_for(fn, meta.get("mime") or ""),
+            "media_path": f"/media/{mid}/{fn}",
+            "media_url": f"{MEDIA_BASE_URL}/media/{mid}/{fn}"}
+
+# ---------- polling grup ----------
+# Satu suara per voter, bisa diubah (suara terbaru menggantikan yang
+# lama — PRIMARY KEY (poll_id, voter) + INSERT OR REPLACE). Voter bisa
+# muse_id atau 'panel' (Wahyu). Polling hanya di grup, bukan 1:1.
+def create_poll(gid, question, options, created_by="panel"):
+    poll_id = "poll-" + uuid.uuid4().hex[:12]
+    now = time.time()
+    with DB_LOCK:
+        DB.execute("INSERT INTO polls(id,group_id,question,options,created_by,created_at,closed) "
+                   "VALUES(?,?,?,?,?,?,0)",
+                   (poll_id, gid, question, json.dumps(options, ensure_ascii=False),
+                    created_by, now))
+        DB.commit()
+    return {"id": poll_id, "group_id": gid, "question": question,
+            "options": options, "created_by": created_by,
+            "created_at": now, "closed": False}
+
+def get_poll(poll_id):
+    with DB_LOCK:
+        r = DB.execute("SELECT id,group_id,question,options,created_by,created_at,closed "
+                       "FROM polls WHERE id=?", (poll_id,)).fetchone()
+    if not r:
+        return None
+    return {"id": r[0], "group_id": r[1], "question": r[2],
+            "options": json.loads(r[3]), "created_by": r[4],
+            "created_at": r[5], "closed": bool(r[6])}
+
+def get_polls(gid):
+    with DB_LOCK:
+        rows = DB.execute("SELECT id,question,options,created_by,created_at,closed "
+                          "FROM polls WHERE group_id=? ORDER BY created_at ASC", (gid,)).fetchall()
+        votes = DB.execute("SELECT poll_id,voter,option_index,ts FROM poll_votes "
+                           "WHERE poll_id IN (SELECT id FROM polls WHERE group_id=?) "
+                           "ORDER BY ts ASC", (gid,)).fetchall()
+    out = []
+    for r in rows:
+        opts = json.loads(r[2])
+        vs = [{"voter": v[1], "option_index": v[2], "ts": v[3]}
+              for v in votes if v[0] == r[0]]
+        counts = [0] * len(opts)
+        for v in vs:
+            if 0 <= v["option_index"] < len(counts):
+                counts[v["option_index"]] += 1
+        out.append({"id": r[0], "question": r[1], "options": opts,
+                    "created_by": r[3], "created_at": r[4],
+                    "closed": bool(r[5]), "votes": vs, "counts": counts,
+                    "total": len(vs)})
+    return out
+
+def record_vote(poll_id, voter, option_index):
+    """Rekam suara (gantikan suara lama voter yang sama). Kembalikan
+    True bila terekam, False bila polling tidak ada/tutup/opsi tidak
+    valid/voter bukan anggota grup."""
+    if not isinstance(poll_id, str) or not poll_id.startswith("poll-"):
+        return False
+    if not isinstance(option_index, int) or isinstance(option_index, bool):
+        return False
+    if not isinstance(voter, str) or not voter:
+        return False
+    with DB_LOCK:
+        row = DB.execute("SELECT group_id, options, closed FROM polls WHERE id=?",
+                         (poll_id,)).fetchone()
+        if not row:
+            return False
+        gid, options_json, closed = row
+        if closed:
+            return False
+        try:
+            options = json.loads(options_json)
+        except ValueError:
+            return False
+        if not (0 <= option_index < len(options)):
+            return False
+        if voter != "panel":
+            mrow = DB.execute("SELECT members FROM groups WHERE id=?", (gid,)).fetchone()
+            if not mrow:
+                return False
+            try:
+                members = json.loads(mrow[0])
+            except ValueError:
+                return False
+            if voter not in members:
+                return False
+        DB.execute("INSERT OR REPLACE INTO poll_votes(poll_id, voter, option_index, ts) "
+                   "VALUES(?,?,?,?)", (poll_id, voter, option_index, time.time()))
+        DB.commit()
+    return True
+
+def close_poll(poll_id):
+    """Tutup polling. Kembalikan (poll, was_open) atau (None, False)."""
+    with DB_LOCK:
+        row = DB.execute("SELECT group_id, question, closed FROM polls WHERE id=?",
+                         (poll_id,)).fetchone()
+        if not row:
+            return None, False
+        if row[2]:
+            return {"id": poll_id, "group_id": row[0], "question": row[1],
+                    "closed": True}, False
+        DB.execute("UPDATE polls SET closed=1 WHERE id=?", (poll_id,))
+        DB.commit()
+    return {"id": poll_id, "group_id": row[0], "question": row[1],
+            "closed": True}, True
 
 # ---------- auth panel (pola panel WG) ----------
 def load_json(path, default):
@@ -308,6 +557,29 @@ def authed(handler):
             if tok in sessions and sessions[tok] > time.time():
                 return True
     return False
+
+def mqtt_basic_authed(handler):
+    """Auth alternatif untuk akses mesin (client Muse / publish-reply):
+    HTTP Basic dengan kredensial MQTT yang sama (user + password dari
+    mqtt-cred.json, yang panel sendiri pakai untuk broker). Dipakai
+    endpoint media (/media/*, /api/upload) supaya Muse bisa download
+    dan upload tanpa sesi login panel. Trust domain-nya sama (tunnel
+    WGuard, panel + broker di Cloud D yang sama)."""
+    auth = handler.headers.get("Authorization") or ""
+    if not auth.startswith("Basic "):
+        return False
+    try:
+        raw = base64.b64decode(auth[6:]).decode()
+        user, _, pw = raw.partition(":")
+    except (ValueError, binascii.Error):
+        return False
+    load_mqtt_cred()
+    if not MQTT_USER:
+        return False
+    return hmac.compare_digest(user, MQTT_USER) and hmac.compare_digest(pw, MQTT_PASS)
+
+def authed_or_mqtt(handler):
+    return authed(handler) or mqtt_basic_authed(handler)
 
 # ---------- WireGuard handshake (opsional, bila wg tersedia) ----------
 def wg_handshakes():
@@ -369,19 +641,21 @@ def on_message(client, userdata, msg):
                 data = json.loads(payload)
                 if isinstance(data, dict):
                     text, msg_id = data.get("text", payload), data.get("msg_id")
+                    meta = data.get("meta") if isinstance(data.get("meta"), dict) else None
                 else:
-                    text, msg_id = payload, None
+                    text, msg_id, meta = payload, None, None
             except ValueError:
-                text, msg_id = payload, None
+                text, msg_id, meta = payload, None, None
             if mid in MUSE_IDS:
-                save_msg(mid, "in", text, msg_id)
+                save_msg(mid, "in", text, msg_id, meta=meta)
                 with status_lock:
                     status[mid]["last_seen"] = time.time()
             return
         if len(parts) == 4 and parts[1] == "group" and parts[3] == "in":
             # Pesan grup: panel -> anggota (sender "panel", SUDAH disimpan
             # saat kirim — jangan simpan 2x) atau anggota -> grup
-            # (sender id Muse, simpan ke thread grup).
+            # (sender id Muse, simpan ke thread grup). Jenis pesan dilihat
+            # dari meta.kind: text (biasa), media, poll, vote.
             gid = parts[2]
             try:
                 data = json.loads(payload)
@@ -395,11 +669,22 @@ def on_message(client, userdata, msg):
             group = get_group(gid)
             if not group or sender not in group["members"]:
                 return
-            save_msg(f"group:{gid}", "in", data.get("text", payload),
-                     data.get("msg_id"), group_id=gid, sender=sender)
+            meta = data.get("meta") if isinstance(data.get("meta"), dict) else None
+            kind = (meta or {}).get("kind") or "text"
             with status_lock:
                 if sender in status:
                     status[sender]["last_seen"] = time.time()
+            if kind == "vote":
+                # Suara polling: rekam saja, jangan jadi bubble chat.
+                # record_vote menolak suara untuk polling yang sudah
+                # ditutup / opsi tidak valid / voter bukan anggota.
+                record_vote(meta.get("poll_id"), sender, meta.get("option_index"))
+                return
+            if kind == "poll":
+                # Poll hanya dibuat panel; abaikan poll dari Muse.
+                return
+            save_msg(f"group:{gid}", "in", data.get("text", payload),
+                     data.get("msg_id"), group_id=gid, sender=sender, meta=meta)
             return
     except Exception:
         pass
@@ -421,29 +706,35 @@ def mqtt_thread():
         except Exception:
             time.sleep(5)
 
-def publish(muse_id, text):
+def publish(muse_id, text, meta=None):
     msg_id = "panel-" + uuid.uuid4().hex[:12]
-    payload = json.dumps({"msg_id": msg_id, "from": "panel",
-                          "text": text, "ts": time.time()}, ensure_ascii=False)
+    payload = {"msg_id": msg_id, "from": "panel",
+               "text": text, "ts": time.time()}
+    if meta:
+        payload["meta"] = meta
     if mqtt_client and mqtt_connected:
-        mqtt_client.publish(f"{TOPIC_PREFIX}/{muse_id}/in", payload, qos=1)
-    save_msg(muse_id, "out", text, msg_id)
+        mqtt_client.publish(f"{TOPIC_PREFIX}/{muse_id}/in",
+                            json.dumps(payload, ensure_ascii=False), qos=1)
+    save_msg(muse_id, "out", text, msg_id, meta=meta)
     return msg_id
 
-def publish_group(group, text):
+def publish_group(group, text, meta=None):
     """Kirim pesan panel ke grup: publish ke topik grup (payload membawa
     member list + snapshot brief) dan simpan ke thread grup."""
     msg_id = "panel-" + uuid.uuid4().hex[:12]
-    payload = json.dumps({"msg_id": msg_id, "group_id": group["id"],
-                          "group_name": group["name"], "sender": "panel",
-                          "from": "panel", "text": text,
-                          "members": group["members"],
-                          "brief": group_brief(group),
-                          "ts": time.time()}, ensure_ascii=False)
+    payload = {"msg_id": msg_id, "group_id": group["id"],
+               "group_name": group["name"], "sender": "panel",
+               "from": "panel", "text": text,
+               "members": group["members"],
+               "brief": group_brief(group),
+               "ts": time.time()}
+    if meta:
+        payload["meta"] = meta
     if mqtt_client and mqtt_connected:
-        mqtt_client.publish(f"{TOPIC_PREFIX}/group/{group['id']}/in", payload, qos=1)
+        mqtt_client.publish(f"{TOPIC_PREFIX}/group/{group['id']}/in",
+                            json.dumps(payload, ensure_ascii=False), qos=1)
     save_msg(f"group:{group['id']}", "out", text, msg_id,
-             group_id=group["id"], sender="panel")
+             group_id=group["id"], sender="panel", meta=meta)
     return msg_id
 
 # ---------- HTML (hitam + abu, SVG saja, grid kartu) ----------
@@ -595,6 +886,31 @@ padding:20px;width:100%;max-width:360px}
 .modal p.err{color:#ff9c9c;font-size:13px;min-height:16px;margin:8px 0}
 .modal .actions{display:flex;gap:8px;margin-top:16px}
 .modal .actions button{flex:1}
+#attachBar{display:none;align-items:center;gap:8px;background:#222;border:1px solid #444;
+border-radius:8px;padding:8px 10px;margin:0 0 8px;font-size:13px;color:#ccc}
+#attachBar.show{display:flex}
+#attachBar .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#attachBar .sz{color:#999;font-size:12px;flex:none}
+#attachBar .err{color:#ff9c9c}
+#attachBar button{background:none;border:0;color:#999;cursor:pointer;padding:4px;display:flex;flex:none}
+#attachBar button:hover{color:#fff}
+#attachBtn{flex:none;padding:10px;display:flex;align-items:center;justify-content:center}
+#pollBtn{flex:none;padding:10px 14px}
+.mediaWrap{margin:4px 0}
+.mediaImg{max-width:100%;max-height:320px;border-radius:8px;display:block}
+.mediaMeta{font-size:12px;color:#999;margin-top:4px}
+.pollCard{margin:8px 0;max-width:92%;padding:10px 12px;border-radius:8px;font-size:14px;
+background:#222;border:1px solid #444}
+.pollQ{font-weight:700}
+.pollOpt{margin:10px 0}
+.pollOptLabel{display:flex;justify-content:space-between;gap:8px}
+.pollCount{color:#999;font-size:12px;flex:none}
+.pollBar{height:6px;background:#111;border-radius:3px;margin-top:4px;overflow:hidden}
+.pollFill{height:100%;background:#eee}
+.pollVoters{color:#999;font-size:12px;margin-top:2px}
+.pollVoteBtn{margin-top:6px;padding:6px 10px;font-size:13px}
+.pollVoteBtn.voted{background:#444;color:#fff;border-color:#666}
+.pollFoot{color:#999;font-size:12px;margin-top:8px}
 </style></head><body>
 <header><span aria-hidden="true">__BOLT__</span><h1>WGuard-MQTT</h1>
 <span class="sub">Panel pusat Muse &mdash; via tunnel WGuard, broker MQTT Cloud D</span>
@@ -614,7 +930,9 @@ padding:20px;width:100%;max-width:360px}
 <div id="chatMain">
 <div id="log"></div>
 <button id="newMsgBtn" onclick="jumpToBottom()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12l7 7 7-7"/></svg><span>Pesan baru</span></button>
-<div class="row"><textarea id="inp" rows="1" placeholder="Tulis pesan ke Muse ini..." autocomplete="off"></textarea>
+<div id="attachBar"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="flex:none"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg><span class="nm" id="attachName"></span><span class="sz" id="attachSize"></span><span class="err" id="attachErr"></span><button onclick="clearAttach()" aria-label="Hapus lampiran"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+<div class="row"><button id="attachBtn" class="ghost" onclick="onAttachClick()" aria-label="Lampirkan file" title="Lampirkan gambar, video, atau audio (maks 25 MB)"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button><input type="file" id="fileInput" accept="image/*,video/*,audio/*" style="display:none"><textarea id="inp" rows="1" placeholder="Tulis pesan ke Muse ini..." autocomplete="off"></textarea>
+<button id="pollBtn" class="ghost" onclick="openPollModal()" style="display:none" title="Buat polling di grup ini">Polling</button>
 <button id="sendBtn" class="sendbtn" aria-label="Kirim" title="Kirim (tahan untuk Broadcast)"><svg class="ic-send" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg><svg class="ic-bc" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2"/><path d="M4.93 19.07a10 10 0 0 1 0-14.14"/><path d="M7.76 16.24a6 6 0 0 1 0-8.49"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg></button></div>
 </div>
 <aside id="groupInfo" aria-label="Explorer">
@@ -672,6 +990,18 @@ padding:20px;width:100%;max-width:360px}
 <p class="err" id="fileModalErr"></p>
 <div class="actions"><button class="ghost" onclick="closeFileModal()">Tutup</button>
 <button id="fileModalEditBtn" onclick="toggleFileEdit()" style="display:flex;align-items:center;gap:6px;justify-content:center"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg><span>Edit</span></button></div>
+</div></div>
+<div class="modal" id="pollModal"><div class="box" style="max-width:440px">
+<h3>Buat polling</h3>
+<p class="note">Polling hanya di grup ini. Satu suara per anggota, bisa diubah. Muses akan vote sekali.</p>
+<label for="pollQ">Pertanyaan</label>
+<input id="pollQ" placeholder="Pertanyaan polling">
+<label>Opsi (minimal 2)</label>
+<div id="pollOpts"></div>
+<div style="margin-top:8px"><button class="ghost" onclick="addPollOpt()">+ Tambah opsi</button></div>
+<p class="err" id="pollErr"></p>
+<div class="actions"><button class="ghost" onclick="closePollModal()">Batal</button>
+<button onclick="submitPoll()">Buat polling</button></div>
 </div></div>
 <script>
 async function api(p,o){const r=await fetch(p,o);if(!r.ok)throw new Error(r.status);return r.json();}
@@ -788,6 +1118,7 @@ function applyFilesPanel(){
   const panel=document.getElementById('groupInfo');
   const ov=document.getElementById('overlay');
   tg.style.display=isGroup?'inline-flex':'none';
+  document.getElementById('pollBtn').style.display=isGroup?'inline-flex':'none';
   const narrow=window.matchMedia('(max-width:700px)').matches;
   const open=isGroup&&filesOpen;
   panel.classList.toggle('open',open);
@@ -806,7 +1137,7 @@ window.addEventListener('resize',()=>{
     if(narrow)filesOpen=false;else filesOpen=filesOpenStored();
     applyFilesPanel();}
 });
-document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeDrawer();closeFilesDrawer();closeUserMenu();closePwModal();closeGroupModal();closeFileModal();}});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeDrawer();closeFilesDrawer();closeUserMenu();closePwModal();closeGroupModal();closeFileModal();closePollModal();}});
 function toggleUserMenu(e){
   e.stopPropagation();
   document.getElementById('userMenu').classList.toggle('open');
@@ -830,6 +1161,7 @@ function closePwModal(){document.getElementById('pwModal').classList.remove('ope
 document.getElementById('pwModal').addEventListener('click',e=>{if(e.target.id==='pwModal')closePwModal();});
 document.getElementById('groupModal').addEventListener('click',e=>{if(e.target.id==='groupModal')closeGroupModal();});
 document.getElementById('fileModal').addEventListener('click',e=>{if(e.target.id==='fileModal')closeFileModal();});
+document.getElementById('pollModal').addEventListener('click',e=>{if(e.target.id==='pollModal')closePollModal();});
 async function submitPw(){
   const err=document.getElementById('pwErr');
   const cur=document.getElementById('pwCur').value;
@@ -1081,6 +1413,119 @@ async function toggleFileEdit(){
     err.textContent='Gagal menyimpan: '+(e.message||'tidak bisa terhubung ke panel.');
   }
 }
+// ---------- Pesan media (render) ----------
+function mediaEl(meta){
+  const wrap=document.createElement('div');wrap.className='mediaWrap';
+  const url=meta.media_path||meta.media_url||'';
+  const kind=meta.media_kind||'';
+  if(kind==='image'){
+    const a=document.createElement('a');a.href=url;a.target='_blank';a.rel='noopener';
+    const img=document.createElement('img');img.className='mediaImg';img.src=url;img.alt=meta.filename||'gambar';
+    a.appendChild(img);wrap.appendChild(a);
+  } else if(kind==='video'){
+    const v=document.createElement('video');v.className='mediaImg';v.controls=true;v.preload='metadata';v.src=url;wrap.appendChild(v);
+  } else if(kind==='audio'){
+    const a=document.createElement('audio');a.controls=true;a.preload='metadata';a.src=url;a.style.width='100%';wrap.appendChild(a);
+  }
+  const cap=document.createElement('div');cap.className='mediaMeta';
+  cap.textContent=(meta.filename||'file')+' ('+fmtSize(meta.size||0)+')';
+  wrap.appendChild(cap);
+  return wrap;
+}
+// ---------- Polling grup (render kartu + vote + tutup) ----------
+function pollCardEl(m,poll){
+  const meta=m.meta||{};
+  const card=document.createElement('div');card.className='pollCard';
+  const opts=meta.options||(poll&&poll.options)||[];
+  const counts=(poll&&poll.counts)||opts.map(()=>0);
+  const votes=(poll&&poll.votes)||[];
+  const closed=!!(poll&&poll.closed);
+  const total=(poll&&poll.total)||0;
+  const who=m.direction==='out'?'Kamu':(MUSE_NAMES[m.sender]||m.sender||'Muse');
+  const h=document.createElement('div');h.className='pollQ';h.textContent=meta.question||(poll&&poll.question)||'Polling';card.appendChild(h);
+  opts.forEach((opt,i)=>{
+    const row=document.createElement('div');row.className='pollOpt';
+    const label=document.createElement('div');label.className='pollOptLabel';
+    const t=document.createElement('span');t.textContent=opt;label.appendChild(t);
+    const c=document.createElement('span');c.className='pollCount';c.textContent=counts[i]+' suara';label.appendChild(c);
+    row.appendChild(label);
+    const bar=document.createElement('div');bar.className='pollBar';
+    const fill=document.createElement('div');fill.className='pollFill';
+    fill.style.width=(total?Math.round(counts[i]/total*100):0)+'%';
+    bar.appendChild(fill);row.appendChild(bar);
+    const voters=votes.filter(v=>v.option_index===i).map(v=>v.voter==='panel'?'Kamu':(MUSE_NAMES[v.voter]||v.voter));
+    if(voters.length){
+      const vs=document.createElement('div');vs.className='pollVoters';vs.textContent=voters.join(', ');row.appendChild(vs);
+    }
+    if(!closed){
+      const myVote=votes.some(v=>v.voter==='panel'&&v.option_index===i);
+      const vb=document.createElement('button');vb.className='ghost pollVoteBtn'+(myVote?' voted':'');
+      vb.textContent=myVote?'Dipilih':'Pilih';
+      vb.onclick=()=>votePoll(meta.poll_id,i);
+      row.appendChild(vb);
+    }
+    card.appendChild(row);
+  });
+  const foot=document.createElement('div');foot.className='pollFoot';
+  foot.textContent='Total '+total+' suara'+(closed?' • Ditutup':'')+' • '+who+' — '+new Date(m.ts*1000).toLocaleString('id-ID');
+  card.appendChild(foot);
+  if(!closed){
+    const cb=document.createElement('button');cb.className='ghost';cb.textContent='Tutup polling';
+    cb.style.cssText='margin-top:8px';
+    cb.onclick=()=>closePoll(meta.poll_id);
+    card.appendChild(cb);
+  }
+  return card;
+}
+async function votePoll(pollId,idx){
+  if(!currentGroup)return;
+  try{await api('/api/groups/'+currentGroup.id+'/polls/'+pollId+'/vote',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({option_index:idx})});}
+  catch(e){}
+  await loadLog();
+}
+async function closePoll(pollId){
+  if(!currentGroup)return;
+  try{await api('/api/groups/'+currentGroup.id+'/polls/'+pollId+'/close',{method:'POST'});}
+  catch(e){}
+  await loadLog();
+}
+// ---------- Modal buat polling ----------
+function openPollModal(){
+  if(!currentGroup)return;
+  document.getElementById('pollErr').textContent='';
+  document.getElementById('pollQ').value='';
+  const box=document.getElementById('pollOpts');box.innerHTML='';
+  addPollOpt();addPollOpt();
+  document.getElementById('pollModal').classList.add('open');
+  document.getElementById('pollQ').focus();
+}
+function closePollModal(){document.getElementById('pollModal').classList.remove('open');}
+function addPollOpt(){
+  const box=document.getElementById('pollOpts');
+  if(box.childElementCount>=10)return;
+  const row=document.createElement('div');row.style.cssText='display:flex;gap:8px;margin:6px 0';
+  const inp=document.createElement('input');inp.placeholder='Opsi '+(box.childElementCount+1);
+  row.appendChild(inp);
+  const rm=document.createElement('button');rm.className='ghost';rm.textContent='Hapus';
+  rm.style.cssText='flex:none;padding:8px 10px';
+  rm.onclick=()=>{if(box.childElementCount>2)row.remove();};
+  row.appendChild(rm);
+  box.appendChild(row);
+}
+async function submitPoll(){
+  const err=document.getElementById('pollErr');
+  const q=document.getElementById('pollQ').value.trim();
+  const opts=[...document.querySelectorAll('#pollOpts input')].map(i=>i.value.trim()).filter(Boolean);
+  err.textContent='';
+  if(!q){err.textContent='Pertanyaan wajib diisi.';return;}
+  if(opts.length<2){err.textContent='Minimal 2 opsi.';return;}
+  try{
+    const r=await fetch('/api/groups/'+currentGroup.id+'/polls',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:q,options:opts})});
+    const d=await r.json();
+    if(!r.ok){err.textContent=d.error||'Gagal membuat polling.';return;}
+    closePollModal();await loadLog(true);
+  }catch(e){err.textContent='Tidak bisa terhubung ke panel.';}
+}
 // Scroll log: otomatis ke bawah hanya saat muat pertama/ganti chat,
 // saat pengguna sudah di dekat bawah, atau sesudah mengirim sendiri.
 // Kalau pengguna sedang baca ke atas, posisi dipertahankan dan tombol
@@ -1106,11 +1551,19 @@ async function loadLog(force){
   if(sel.indexOf('group:')===0){
     const gid=sel.slice(6);
     const d=await api('/api/groups/'+gid+'/messages');
+    let pollsById={};
+    try{const pd=await api('/api/groups/'+gid+'/polls');(pd.polls||[]).forEach(p=>{pollsById[p.id]=p;});}catch(e){}
     log.innerHTML='';
     d.messages.forEach(m=>{
+      const meta=m.meta||null;
+      if(meta&&meta.kind==='poll'){
+        log.appendChild(pollCardEl(m,pollsById[meta.poll_id]));
+        return;
+      }
       const el=document.createElement('div');
       el.className='msg '+(m.direction==='out'?'out':'in');
-      el.textContent=m.text;
+      if(meta&&meta.kind==='media')el.appendChild(mediaEl(meta));
+      if(m.text)el.appendChild(document.createTextNode(m.text));
       const t=document.createElement('span');t.className='t';
       const who=m.direction==='out'?'Kamu':(MUSE_NAMES[m.sender]||m.sender||'Muse');
       t.textContent=who+' — '+new Date(m.ts*1000).toLocaleString('id-ID');
@@ -1126,7 +1579,9 @@ async function loadLog(force){
     try{const p=JSON.parse(m.text);if(p&&p.ack==='received'&&p.msg_id)return;}catch(e){}
     const el=document.createElement('div');
     el.className='msg '+(m.direction==='out'?'out':'in');
-    el.innerHTML='';el.textContent=m.text;
+    const meta=m.meta||null;
+    if(meta&&meta.kind==='media')el.appendChild(mediaEl(meta));
+    if(m.text)el.appendChild(document.createTextNode(m.text));
     const t=document.createElement('span');t.className='t';
     t.textContent=(m.direction==='out'?'Kamu':'Muse')+' — '+new Date(m.ts*1000).toLocaleString('id-ID');
     el.appendChild(t);
@@ -1161,20 +1616,72 @@ sendBtn.addEventListener('pointerleave',()=>clearTimeout(holdTimer));
 sendBtn.addEventListener('pointercancel',()=>clearTimeout(holdTimer));
 sendBtn.addEventListener('contextmenu',e=>e.preventDefault());
 sendBtn.addEventListener('click',()=>{if(held){held=false;return;}if(bcMode){sendBroadcast();}else{send();}});
+// ---------- Lampiran media (gambar/video/audio, maks 25 MB) ----------
+// File di-upload dulu ke panel (/api/upload), lalu pesan dikirim dengan
+// meta media; yang lewat MQTT hanya referensi (bukan biner).
+const MEDIA_MAX_BYTES=25*1024*1024;
+let pendingFile=null, pendingMedia=null;
+const fileInput=document.getElementById('fileInput');
+function fmtSize(n){if(n>=1048576)return (n/1048576).toFixed(1)+' MB';if(n>=1024)return (n/1024).toFixed(1)+' KB';return n+' B';}
+function showAttachBar(name,size,err){
+  const bar=document.getElementById('attachBar');
+  document.getElementById('attachName').textContent=name||'';
+  document.getElementById('attachSize').textContent=size!=null?'('+fmtSize(size)+')':'';
+  document.getElementById('attachErr').textContent=err||'';
+  bar.classList.add('show');
+}
+function hideAttachBar(){document.getElementById('attachBar').classList.remove('show');}
+function onAttachClick(){fileInput.click();}
+fileInput.addEventListener('change',()=>{
+  const f=fileInput.files[0];
+  if(!f)return;
+  if(f.size>MEDIA_MAX_BYTES){showAttachBar(f.name,f.size,'File maksimal 25 MB.');fileInput.value='';pendingFile=null;pendingMedia=null;return;}
+  pendingFile=f;pendingMedia=null;
+  showAttachBar(f.name,f.size,'');
+});
+function clearAttach(){pendingFile=null;pendingMedia=null;fileInput.value='';hideAttachBar();}
+async function uploadPending(){
+  if(pendingMedia)return pendingMedia;
+  if(!pendingFile)return null;
+  const fd=new FormData();fd.append('file',pendingFile);
+  const r=await fetch('/api/upload',{method:'POST',body:fd});
+  const d=await r.json();
+  if(!r.ok)throw new Error((d&&d.error)||('HTTP '+r.status));
+  pendingMedia=d.media;
+  return pendingMedia;
+}
 async function send(){
-  const v=inp.value.trim();if(!v||!sel)return;
-  inp.value='';autoGrow();
-  if(sel.indexOf('group:')===0){
-    await api('/api/groups/'+sel.slice(6)+'/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:v})});
-  } else {
-    await api('/api/chat/'+sel,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:v})});
+  const v=inp.value.trim();
+  if((!v&&!pendingFile&&!pendingMedia)||!sel)return;
+  let meta=null;
+  if(pendingFile||pendingMedia){
+    try{meta=await uploadPending();}
+    catch(e){showAttachBar(pendingFile?pendingFile.name:'',pendingFile?pendingFile.size:null,'Gagal upload: '+(e.message||'tidak bisa terhubung ke panel.'));return;}
   }
+  inp.value='';autoGrow();
+  const body={text:v};
+  if(meta)body.meta=meta;
+  if(sel.indexOf('group:')===0){
+    await api('/api/groups/'+sel.slice(6)+'/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  } else {
+    await api('/api/chat/'+sel,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  }
+  clearAttach();
   await loadLog(true);
 }
 async function sendBroadcast(){
-  const v=inp.value.trim();if(!v)return;
+  const v=inp.value.trim();
+  if(!v&&!pendingFile&&!pendingMedia)return;
+  let meta=null;
+  if(pendingFile||pendingMedia){
+    try{meta=await uploadPending();}
+    catch(e){showAttachBar(pendingFile?pendingFile.name:'',pendingFile?pendingFile.size:null,'Gagal upload: '+(e.message||'tidak bisa terhubung ke panel.'));return;}
+  }
   inp.value='';autoGrow();setBcMode(false);
-  await api('/api/broadcast',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:v})});
+  const body={text:v};
+  if(meta)body.meta=meta;
+  await api('/api/broadcast',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  clearAttach();
   await loadLog(true);
 }
 document.getElementById('log').addEventListener('scroll',()=>{const log=document.getElementById('log');if(isNearBottom(log)){newBelow=false;showNewMsgBtn(false);}});
@@ -1215,6 +1722,61 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, code=200):
         self._send(code, json.dumps(obj, ensure_ascii=False), "application/json")
 
+    def _send_media(self, target):
+        """Sajikan satu file media; dukung satu Range (bytes=) supaya
+        video/audio bisa di-seek dari pemutar browser."""
+        size = os.path.getsize(target)
+        ctype = mime_for(target)
+        start, end, status = 0, size - 1, 200
+        range_hdr = self.headers.get("Range") or ""
+        if range_hdr.startswith("bytes="):
+            try:
+                spec = range_hdr[6:].split(",", 1)[0].strip()
+                a, _, b = spec.partition("-")
+                start = int(a) if a else 0
+                end = int(b) if b else size - 1
+                end = min(end, size - 1)
+                if start > end or start >= size:
+                    raise ValueError
+                status = 206
+            except ValueError:
+                start, end, status = 0, size - 1, 200
+        with open(target, "rb") as f:
+            f.seek(start)
+            data = f.read(end - start + 1)
+        extra = {"Accept-Ranges": "bytes"}
+        if status == 206:
+            extra["Content-Range"] = f"bytes {start}-{end}/{size}"
+        return self._send(status, data, ctype, extra)
+
+    def _handle_upload(self, raw):
+        """Terima multipart/form-data field 'file', simpan via
+        save_media_bytes, kembalikan meta media."""
+        import cgi
+        ctype = self.headers.get("Content-Type") or ""
+        if "multipart/form-data" not in ctype:
+            return self._json({"error": "harus multipart/form-data"}, 400)
+        try:
+            fs = cgi.FieldStorage(fp=io.BytesIO(raw), headers=self.headers,
+                                  environ={"REQUEST_METHOD": "POST",
+                                           "CONTENT_TYPE": ctype,
+                                           "CONTENT_LENGTH": str(len(raw))})
+        except Exception:
+            return self._json({"error": "multipart tidak valid"}, 400)
+        if "file" not in fs:
+            return self._json({"error": "field file wajib diisi"}, 400)
+        item = fs["file"]
+        if not getattr(item, "filename", None):
+            return self._json({"error": "pilih file dulu"}, 400)
+        try:
+            data = item.file.read()
+        except (OSError, ValueError):
+            return self._json({"error": "tidak bisa membaca file"}, 400)
+        meta, err = save_media_bytes(data, item.filename, item.type or "")
+        if err:
+            return self._json({"error": err}, 400)
+        return self._json({"ok": True, "media": meta})
+
     def do_GET(self):
         u = urlparse(self.path)
         if u.path == "/login":
@@ -1230,6 +1792,19 @@ class Handler(BaseHTTPRequestHandler):
                     sessions.pop(part.split("=", 1)[1], None)
             return self._send(302, "", extra={"Set-Cookie": "wgm_session=; Path=/; Max-Age=0",
                                               "Location": "/login"})
+        if u.path.startswith("/media/"):
+            # File media: butuh sesi panel ATAU Basic auth kredensial MQTT
+            # (client Muse download tanpa sesi login).
+            if not authed_or_mqtt(self):
+                return self._json({"error": "unauthorized"}, 401)
+            rest = u.path[len("/media/"):]
+            parts = [unquote(p) for p in rest.split("/")]
+            if len(parts) != 2:
+                return self._json({"error": "not found"}, 404)
+            target = media_file_path(parts[0], parts[1])
+            if not target or not os.path.isfile(target):
+                return self._json({"error": "file tidak ditemukan"}, 404)
+            return self._send_media(target)
         if not authed(self):
             return self._send(302, "", extra={"Location": "/login"})
         if u.path == "/":
@@ -1272,6 +1847,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"brief": group})
             if len(parts) == 2 and parts[1] == "files":
                 return self._json({"files": list_group_files(gid)})
+            if len(parts) == 2 and parts[1] == "polls":
+                return self._json({"polls": get_polls(gid)})
             if len(parts) >= 3 and parts[1] == "files":
                 rel = "/".join(parts[2:])
                 target = group_file_path(gid, rel)
@@ -1300,6 +1877,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         u = urlparse(self.path)
         length = int(self.headers.get("Content-Length") or 0)
+        if u.path == "/api/upload" and length > MEDIA_MAX_BYTES + 1024 * 1024:
+            # Tolak sebelum membaca body supaya upload raksasa tidak
+            # memenuhi memori panel.
+            return self._json({"error": "file maksimal 25 MB"}, 413)
         raw = self.rfile.read(length) if length else b""
         if u.path == "/login":
             pw = parse_qs(raw.decode()).get("password", [""])[0]
@@ -1310,6 +1891,10 @@ class Handler(BaseHTTPRequestHandler):
                     "Set-Cookie": f"wgm_session={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL}",
                     "Location": "/"})
             return self._send(200, LOGIN_PAGE.replace("</form>", "</form><p>Password salah.</p>"))
+        if u.path == "/api/upload":
+            if not authed_or_mqtt(self):
+                return self._json({"error": "unauthorized"}, 401)
+            return self._handle_upload(raw)
         if not authed(self):
             return self._json({"error": "unauthorized"}, 401)
         try:
@@ -1333,9 +1918,12 @@ class Handler(BaseHTTPRequestHandler):
         if u.path.startswith("/api/chat/"):
             mid = unquote(u.path.split("/")[-1])
             text = (data.get("text") or "").strip()
-            if mid not in MUSE_IDS or not text:
+            meta = valid_media_meta(data.get("meta")) if data.get("meta") else None
+            if mid not in MUSE_IDS or (not text and not meta):
                 return self._json({"error": "muse/text tidak valid"}, 400)
-            return self._json({"msg_id": publish(mid, text)})
+            if data.get("meta") and not meta:
+                return self._json({"error": "media tidak valid"}, 400)
+            return self._json({"msg_id": publish(mid, text, meta)})
         if u.path == "/api/groups":
             name = (data.get("name") or "").strip()
             members = data.get("members") or []
@@ -1358,9 +1946,37 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "group tidak ditemukan"}, 404)
             if len(parts) == 2 and parts[1] == "messages":
                 text = (data.get("text") or "").strip()
-                if not text:
+                meta = valid_media_meta(data.get("meta")) if data.get("meta") else None
+                if not text and not meta:
                     return self._json({"error": "text kosong"}, 400)
-                return self._json({"msg_id": publish_group(group, text)})
+                if data.get("meta") and not meta:
+                    return self._json({"error": "media tidak valid"}, 400)
+                return self._json({"msg_id": publish_group(group, text, meta)})
+            if len(parts) == 2 and parts[1] == "polls":
+                question = (data.get("question") or "").strip()
+                options = [(o or "").strip() for o in (data.get("options") or [])]
+                options = [o for o in options if o]
+                if not question or len(options) < 2 or len(options) > 10:
+                    return self._json({"error": "pertanyaan + minimal 2 opsi (maks 10) wajib diisi"}, 400)
+                poll = create_poll(gid, question, options, created_by="panel")
+                publish_group(group, question, meta={"kind": "poll", "poll_id": poll["id"],
+                                                     "question": question, "options": options})
+                return self._json({"poll": poll})
+            if len(parts) == 4 and parts[1] == "polls" and parts[3] == "vote":
+                poll = get_poll(parts[2])
+                if not poll or poll["group_id"] != gid:
+                    return self._json({"error": "polling tidak ditemukan"}, 404)
+                if not record_vote(poll["id"], "panel", data.get("option_index")):
+                    return self._json({"error": "suara tidak valid atau polling sudah ditutup"}, 400)
+                return self._json({"ok": True})
+            if len(parts) == 4 and parts[1] == "polls" and parts[3] == "close":
+                poll = get_poll(parts[2])
+                if not poll or poll["group_id"] != gid:
+                    return self._json({"error": "polling tidak ditemukan"}, 404)
+                poll, was_open = close_poll(poll["id"])
+                if was_open:
+                    publish_group(group, "Polling ditutup: " + poll["question"])
+                return self._json({"ok": True, "poll": poll})
             if len(parts) == 2 and parts[1] == "files":
                 rel = (data.get("path") or "").strip()
                 content = data.get("content")
@@ -1379,12 +1995,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "path": rel})
         if u.path == "/api/broadcast":
             text = (data.get("text") or "").strip()
-            if not text:
+            meta = valid_media_meta(data.get("meta")) if data.get("meta") else None
+            if not text and not meta:
                 return self._json({"error": "text kosong"}, 400)
-            ids = [publish(m["id"], text) for m in MUSES]
+            if data.get("meta") and not meta:
+                return self._json({"error": "media tidak valid"}, 400)
+            ids = [publish(m["id"], text, meta) for m in MUSES]
             if mqtt_client and mqtt_connected:
+                payload = {"text": text, "ts": time.time()}
+                if meta:
+                    payload["meta"] = meta
                 mqtt_client.publish(f"{TOPIC_PREFIX}/broadcast/in",
-                                    json.dumps({"text": text, "ts": time.time()}), qos=1)
+                                    json.dumps(payload, ensure_ascii=False), qos=1)
             return self._json({"msg_ids": ids})
         return self._json({"error": "not found"}, 404)
 

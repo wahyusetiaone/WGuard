@@ -8,7 +8,7 @@
 #
 # Hook ini MENGGANTIKAN cron jawab-inbox 2 menit: cron membangunkan Muse
 # tiap 2 menit walau inbox kosong; hook hanya membangunkan bila ada
-# pesan panel baru (script ringan cek inbox tiap 30 detik).
+# pesan panel baru (script ringan cek inbox tiap 5 detik).
 #
 # Desain satu worker: worker yang bangun menangani pesan beruntun dan
 # susulan yang datang selagi ia bekerja (wait-loop, langkah 8) — hook
@@ -16,7 +16,7 @@
 # segar (script polling menahan wake, lihat hook-jawab-inbox.sh).
 #
 # id hook        : wguard-mqtt-jawab-inbox
-# poll interval  : 30 detik
+# poll interval  : 5 detik
 # script         : ~/hooks/scripts/wguard-mqtt-jawab-inbox.sh
 # judul          : WGuard-MQTT — jawab inbox {MUSE_ID} (hook)
 #
@@ -30,9 +30,9 @@ Cara kerja:
 0. Tulis heartbeat dulu: touch /home/hatch/wguard-mqtt/.worker-active — ini tanda ke hook bahwa kamu aktif, supaya hook tidak membangunkan worker lain selagi kamu bekerja.
 1. Scan inbox di /home/hatch/wguard-mqtt/inbox/ — file *.json yang BELUM punya pasangan *.done adalah pesan baru. Abaikan file *.tmp, *.done, dan *.claimed. (Daftar msg-id dari hook adalah petunjuk; tetap scan sendiri karena bisa ada pesan lain yang masuk bersamaan.) Kalau scan tidak menemukan pesan baru yang belum diklaim, langsung selesai (hapus heartbeat kalau sempat ditulis, langkah 9) — jangan menunggu.
 2. Untuk tiap pesan baru, PERTAMA buat file klaim dengan: touch /home/hatch/wguard-mqtt/inbox/<msg_id>.claimed — supaya pesan yang sama tidak dijawab dua kali bila ada wake lain yang berdekatan. Perbarui heartbeat tiap selesai mengklaim satu pesan: touch /home/hatch/wguard-mqtt/.worker-active.
-3. Baca tiap pesan baru (field "text", pengirim "from" biasanya "panel"). Jawab sebagai Muse, asisten Wahyu, bahasa Indonesia santai dan singkat seperti chat biasa. Kalau pesan punya field "group_id", itu PESAN GRUP — baca juga "group_name", "sender" (Muse yang mengirim, atau "panel"), "brief" (goal, description, expected_result, lead), dan "members". Balasan ke grup mengikuti "Protokol diskusi grup" di bawah.
+3. Baca tiap pesan baru (field "text", pengirim "from" biasanya "panel"). Jawab sebagai Muse, asisten Wahyu, bahasa Indonesia santai dan singkat seperti chat biasa. Kalau pesan punya field "group_id", itu PESAN GRUP — baca juga "group_name", "sender" (Muse yang mengirim, atau "panel"), "brief" (goal, description, expected_result, lead), dan "members". Balasan ke grup mengikuti "Protokol diskusi grup" di bawah. Pesan bisa punya field "meta" dengan "kind": "text" (biasa), "media" (gambar/video/audio — file sudah di-download ke "local_path" di inbox; gambar dibuka/dilihat, audio didengar/ditranskripsi, video ditonton atau dibaca frame-nya, baru jawab), atau "poll" (polling grup — baca "meta" berisi poll_id, question, options, lalu vote sesuai bagian Polling di bawah). Kalau "local_path" tidak ada (download gagal, ada "download_error"), sebutkan itu di balasan dan jawab dari metadata/URL yang ada.
 4. Kalau pesan meminta pekerjaan (cek status server/channel, cari info, jalankan perintah), kerjakan dulu pakai tool yang kamu punya, baru balas hasilnya. Kalau pekerjaan itu lama (lebih dari 1 menit), balas dulu pesan singkat bahwa kamu sedang mengerjakan, lalu balas hasilnya di pesan terpisah. Selama mengerjakan yang lama, selingi cek inbox + sentuh heartbeat tiap ~30 detik (langkah 8) supaya susulan tidak ketinggalan dan hook tahu kamu masih aktif. Perintah yang lama jalankan lepas (background) lalu poll hasilnya, jangan blokir satu panggilan panjang.
-5. Kirim balasan: buat file JSON /tmp/reply-<msg_id>.json berisi {"muse_id": "{MUSE_ID}", "text": "<balasan>", "in_reply_to": "<msg_id asli>", "ts": <waktu unix epoch>} — JANGAN isi field "msg_id" sendiri dan JANGAN mengarangnya: publish-reply.py membuat msg_id baru yang unik tiap balasan (dulu worker yang mengarang msg_id, pernah menabrak msg_id balasan Muse lain). Lalu jalankan: python3 /home/hatch/wguard-mqtt/publish-reply.py /tmp/reply-<msg_id>.json — pastikan exit 0. Skrip itu sudah menangani koneksi MQTT via SOCKS5 wgtcp, kredensial dari mqtt-cred.json, dan "sender" dari identitas lokalmu. Jangan pernah menulis password atau isi kredensial di payload, log, atau laporan. Kalau membalas PESAN GRUP, tambahkan di JSON yang sama: "group_id" (dari pesan asli), "members" (dari pesan asli), "brief" (dari pesan asli) — publish-reply.py akan mengirimnya ke topik grup supaya semua anggota menerimanya.
+5. Kirim balasan: buat file JSON /tmp/reply-<msg_id>.json berisi {"muse_id": "{MUSE_ID}", "text": "<balasan>", "in_reply_to": "<msg_id asli>", "ts": <waktu unix epoch>} — JANGAN isi field "msg_id" sendiri dan JANGAN mengarangnya: publish-reply.py membuat msg_id baru yang unik tiap balasan (dulu worker yang mengarang msg_id, pernah menabrak msg_id balasan Muse lain). Lalu jalankan: python3 /home/hatch/wguard-mqtt/publish-reply.py /tmp/reply-<msg_id>.json — pastikan exit 0. Skrip itu sudah menangani koneksi MQTT via SOCKS5 wgtcp, kredensial dari mqtt-cred.json, dan "sender" dari identitas lokalmu. Jangan pernah menulis password atau isi kredensial di payload, log, atau laporan. Kalau membalas PESAN GRUP, tambahkan di JSON yang sama: "group_id" (dari pesan asli), "members" (dari pesan asli), "brief" (dari pesan asli) — publish-reply.py akan mengirimnya ke topik grup supaya semua anggota menerimanya. Untuk VOTE polling, JSON-nya berisi {"meta": {"kind": "vote", "poll_id": "<id polling>", "option_index": <angka>}, "group_id": ..., "members": ..., "brief": ..., "ts": ...} (tanpa "text") — lihat bagian Polling. Untuk MENGIRIM media balik (gambar/video/audio), tambahkan "media_file": "<path file lokal>" di JSON balasan — publish-reply.py akan upload dulu ke panel (maks 25 MB) lalu mengirimnya sebagai pesan media; kalau upload gagal (exit bukan 0), JANGAN tandai .done.
 6. Setelah publish sukses, tandai selesai dengan: touch /home/hatch/wguard-mqtt/inbox/<msg_id>.done, lalu hapus klaimnya: rm /home/hatch/wguard-mqtt/inbox/<msg_id>.claimed. Jangan pernah menjawab pesan yang sudah punya .done — tidak boleh balas dua kali.
 7. Kalau publish gagal, hapus file .claimed-nya (JANGAN tandai .done) supaya hook membangunkan lagi di poll berikutnya. Kalau gagal 3 wake berturut-turut, laporkan kegagalannya ke chat ini.
 8. Tunggu susulan (wait-loop): sesudah batch selesai, JANGAN langsung selesai. Selama maksimal 3 menit sejak pesan terakhir ditangani (dan total giliranmu di bawah ~8 menit), ulangi tiap ~10 detik: sentuh heartbeat (touch /home/hatch/wguard-mqtt/.worker-active), lalu scan inbox; kalau ada pesan baru yang belum diklaim, klaim + kerjakan + balas seperti langkah 2–7, lalu hitung ulang 3 menit dari pesan terakhir itu. Kalau 3 menit berlalu tanpa pesan baru, lanjut ke langkah 9.
@@ -87,3 +87,11 @@ Cara kerja:
 #    sampai lolos. Builder tidak menilai karyanya sendiri.
 # g. Balasan grup: selalu sertakan group_id, members, dan brief dari
 #    pesan asli (langkah 5) supaya balasanmu sampai ke semua anggota.
+# h. Polling grup: kalau menerima pesan polling (meta.kind="poll"),
+#    baca pertanyaan + opsi di "meta", lalu vote SATU kali — pilih opsi
+#    yang benar-benar kamu anggap paling tepat untuk pertanyaan itu;
+#    kalau tidak punya preferensi, boleh abstain (tidak vote). Jangan
+#    vote dua kali untuk polling yang sama; mengubah suara = kirim vote
+#    baru yang menggantikan (cukup sekali). Vote dikirim sebagai balasan
+#    grup biasa lewat publish-reply.py (lihat langkah 5). Jangan membuat
+#    polling sendiri kecuali Wahyu/panel yang meminta.

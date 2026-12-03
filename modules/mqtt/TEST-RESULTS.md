@@ -486,3 +486,190 @@ rasa scroll persis di layarnya.
 
 Status repo: working tree berisi perbaikan msg_id + Explorer + scroll ini,
 BELUM ter-commit — push sekaligus dilakukan parent (README tidak disentuh).
+
+## Pesan media + polling grup V1 (3 Des 2026 ~23:51–00:10 WIB)
+
+Permintaan Wahyu 3 Des 06:38: chat bisa kirim gambar/video/audio (1:1 dan
+grup), dan grup bisa polling. Desain: media TIDAK dikirim biner lewat
+MQTT — file di-upload dulu ke panel via HTTP, disimpan di Cloud D, lalu
+yang lewat MQTT hanya referensi (URL + metadata). Batas ukuran **25 MB
+per file** (didokumentasikan di UI + di sini); file lebih besar ditolak
+dengan pesan jelas.
+
+Perubahan (repo `modules/mqtt/`, 4 file, +849/-48 terhadap `13831cc`):
+- Panel `panel/panel-mqtt.py`:
+  - Backend: `MEDIA_DIR` (`/var/www/wguard-mqtt/media`, env
+    `WGUARD_MQTT_MEDIA_DIR`), `MEDIA_MAX_BYTES` 25 MB, `MEDIA_BASE_URL`
+    (`http://10.200.200.1:8090`, env `WGUARD_MQTT_PANEL_URL`),
+    `MEDIA_EXTS` (gambar jpg/jpeg/png/gif/webp/bmp/svg; video
+    mp4/webm/mov/mkv/avi; audio mp3/wav/ogg/oga/m4a/flac/opus).
+    Kolom baru `messages.meta` (JSON) + tabel `polls` (id, group_id,
+    question, options JSON, created_by, created_at, closed) +
+    `poll_votes` (poll_id, voter, option_index, ts, PK poll_id+voter).
+    `save_msg(..., meta=)`, history menyertakan meta; `delete_group`
+    ikut menghapus polls/votes.
+  - Helper media: `media_kind_for`, `safe_media_name` (anti path
+    traversal), `save_media_bytes` → `MEDIA_DIR/<id>/<nama-aman>/`,
+    `media_file_path` (tolak traversal), `valid_media_meta`
+    (validasi ulang ke disk — meta palsu/file hilang → 400).
+  - Helper polling: `create_poll`, `get_poll`, `get_polls`
+    (counts/votes/total), `record_vote` (INSERT OR REPLACE — satu
+    suara per voter, bisa diubah; tolak closed/invalid/bukan anggota),
+    `close_poll` (tutup sekali saja yang mengumumkan).
+  - Auth: `mqtt_basic_authed` (HTTP Basic kredensial MQTT dari
+    mqtt-cred.json) + `authed_or_mqtt` untuk endpoint media saja.
+  - `publish`/`publish_group` menerima `meta` dan menyertakannya di
+    payload MQTT; `on_message` membaca `meta.kind` (`text`/`media`/
+    `poll`/`vote`): 1:1 simpan meta; grup `vote` → `record_vote` saja
+    (tanpa bubble chat), `poll` dari Muse diabaikan, media/teks disimpan
+    dengan meta.
+  - Route: `GET /media/<id>/<file>` (sesi panel ATAU MQTT Basic, 401
+    bila tidak ada; dukung satu Range `bytes=` untuk seek);
+    `POST /api/upload` (multipart field `file`, 413 bila Content-Length
+    > 26 MB, balas `{"ok": true, "media": meta}`);
+    `GET/POST /api/groups/<gid>/polls`;
+    `POST /api/groups/<gid>/polls/<poll_id>/vote` (voter 'panel');
+    `POST .../close` (closed=1, umumkan "Polling ditutup: <pertanyaan>"
+    ke grup hanya saat pertama kali ditutup); `POST /api/chat/<id>`,
+    grup `/messages`, `/api/broadcast` menerima `meta` opsional
+    (divalidasi `valid_media_meta`, 400 bila palsu; teks boleh kosong
+    bila ada media).
+  - UI: tombol lampiran (ikon penjepit SVG) + file input tersembunyi
+    (`accept="image/*,video/*,audio/*"`) + bar lampiran (nama + ukuran
+    + error + X) di baris input; tombol "Polling" (grup saja); modal
+    polling (pertanyaan + opsi dinamis tambah/hapus, min 2 maks 10);
+    JS `pendingFile`/`pendingMedia`, `uploadPending()` (FormData →
+    /api/upload), `send()`/`sendBroadcast()` upload dulu baru kirim
+    `{text, meta}`; `loadLog` me-render media (gambar thumbnail +
+    link buka penuh, `<video controls>`, `<audio controls>`, nama +
+    ukuran via `mediaEl`) dan kartu polling (`pollCardEl`: pertanyaan,
+    per-opsi jumlah + nama voter + tombol vote (yang sudah dipilih
+    panel bertanda "Dipilih"), bar, total, badge tertutup, tombol
+    "Tutup polling"; polling diambil per loadLog grup);
+    `votePoll`/`closePoll` POST lalu `loadLog()`; Escape + klik-di-luar
+    menutup modal polling.
+  - Perbaikan MIME (ketemu saat E2E): `mimetypes` di Cloud D tidak
+    kenal `.wav`/`.mp4` dan curl `-F` mengirim `application/octet-stream`
+    — helper baru `mime_for` + peta `MEDIA_MIME` (ekstensi yang
+    didukung selalu punya MIME benar); dipakai di `save_media_bytes`,
+    `valid_media_meta`, dan penyajian `/media/*` (Content-Type).
+- Client `muse-mqtt-client.py`: `download_media()` (HTTP lewat SOCKS5
+  wgtcp untuk 10.200.200.1, langsung untuk 127.0.0.1, Basic auth kredensial
+  MQTT, allowlist host hanya 10.200.200.1:8090 / 127.0.0.1:8090, cap
+  25 MB); `_handle_media()` download di thread latar (supaya download
+  25 MB ~20 detik lewat tunnel tidak memblokir loop MQTT) lalu tulis
+  inbox JSON dengan `local_path` (ke `inbox/<msg_id>.<ext>`) atau
+  `download_error` (pesan TETAP ditulis, tidak pernah dibuang), lalu ack
+  1:1; `on_message` membaca `meta.kind`: grup `vote` diabaikan (panel
+  yang merekam), grup `poll` + media masuk inbox, 1:1 media juga lewat
+  thread.
+- `publish-reply.py`: dukung `"media_file"` di JSON balasan — upload file
+  lokal ke panel `/api/upload` via SOCKS multipart + MQTT Basic auth
+  (cek 25 MB, exit 1 bila gagal), set `payload["meta"]`, caption default
+  nama file; docstring diperbarui.
+- `hook-jawab-inbox.md`: langkah 3 — sadar `meta.kind` (media: buka
+  `local_path` — lihat gambar, dengar/transkripsi audio, tonton/baca
+  frame video — baru jawab; tanpa `local_path` sebutkan dan jawab dari
+  metadata/URL; poll: baca poll_id + pertanyaan + opsi di `meta`);
+  langkah 5 — vote (JSON `meta: {kind: vote, poll_id, option_index}` +
+  group_id/members/brief, tanpa text) dan kirim media balik
+  (`"media_file": "<path lokal>"`, 25 MB, gagal upload → JANGAN tandai
+  `.done`); protokol grup butir h — Polling grup (vote SATU kali dengan
+  preferensi asli, boleh abstain, jangan vote dua kali, ubah suara =
+  satu vote baru pengganti, jangan buat polling kecuali diminta).
+  Header md dikoreksi: poll interval 30 → 5 detik (sesuai keputusan
+  Wahyu 3 Des pagi — hook live tetap `poll_interval_secs: 5`).
+
+Verifikasi:
+- `python3 -m py_compile` ketiga file Python lolos; `node --check` JS
+  yang diekstrak dari PAGE lolos; HTML seimbang (0 error, 0 tag tak
+  tertutup); id kunci (`fileInput`, `attachBtn`, `attachBar`, `pollBtn`,
+  `pollModal`, `pollQ`, `pollOpts`, `pollErr`, `newMsgBtn`, ...) 1x.
+  Skrip cek: `~/workspace/wg-panel/check-panel.py` (persisten).
+- Uji fungsional state machine JS (node, stub DOM minimal, kode asli
+  panel, `~/workspace/wg-panel/test-media-poll.js`): **46 assert lolos,
+  0 gagal** — attach (nama/ukuran tampil, >25 MB ditolak + pesan error),
+  kirim media 1:1 (upload FormData → POST chat dengan meta), render
+  gambar (img src=media_path + link buka penuh), audio/video element
+  (+ controls), kartu polling grup (pertanyaan, jumlah suara, nama
+  voter, total, tombol Pilih/Dipilih, vote → POST, tutup → POST,
+  video grup), modal buat polling (2 opsi awal, tambah opsi, submit
+  2 opsi (yang kosong dibuang), error bila 1 opsi + modal tetap
+  terbuka), tombol Polling sembunyi di 1:1, broadcast media.
+- Deploy panel: backup live dulu
+  (`/root/wguard-mqtt-backup-20261203-media-poll/`, panel lama md5
+  `35c8f66297c0cd045afbc8a2385d7bca`), scp, `systemctl restart
+  wguard-mqtt-panel` → active, `/login` 200, md5 live
+  `b19cd56b5fc662e907a7d97206b711cf` sama dengan repo, listener tetap
+  hanya 127.0.0.1:8090 + 10.200.200.1:8090. Skema DB terverifikasi:
+  tabel `polls` + `poll_votes` terbentuk, kolom `messages.meta` ada.
+  Redeploy kedua untuk perbaikan MIME (backup
+  `/root/wguard-mqtt-backup-20261203-mime/`): md5 live
+  `718a37a36dc0b087d338f9a557f327f8` sama dengan repo.
+- Client Muse A di-restart dengan kode baru (pid 49628, connected as
+  muse-a 23:51 WIB); definisi hook live di-update via `hooks.update`
+  (prompt baru byte-identik dengan md kecuali newline akhir,
+  `poll_interval_secs: 5` TETAP, enabled, script + delivery sama),
+  `dry_run` silent ("tidak ada pesan panel baru").
+- E2E live (grup tes terpisah `grp-2abe0485`, anggota hanya muse-a,
+  dibuat 23:54 WIB, dihapus sesudah tes):
+  - Upload gambar (2.909 byte, `tes-gambar.png` — latar biru, lingkaran
+    merah, teks kuning "TES MEDIA 123"), audio WAV 176.478 byte (nada
+    440 Hz, 2 detik), video MP4 10.904 byte (testsrc 320x240, 2 detik)
+    via `/api/upload` (MQTT Basic auth) → meta lengkap (media_id,
+    media_path, media_url). File 26 MB → **413** ditolak.
+  - Pesan media sampai ke inbox Muse A dengan file ter-download dan
+    md5 SAMA PERSIS dengan aslinya (gambar `.png`, audio `.wav`,
+    video `.mp4`, gambar grup `.png`); `local_path` terisi, tanpa
+    `download_error`. Pesan polling sampai ke inbox grup dengan meta
+    lengkap (poll_id, question, options).
+  - Worker menjawab SEMUA (`.done` semua): kontrol teks 1:1 → "kontrol
+    ok"; gambar 1:1 → "latar belakang biru, ada lingkaran merah besar
+    di tengah, dan di bawahnya ada tulisan kuning 'TES MEDIA 123'"
+    (BENAR melihat gambar); audio 1:1 → "nada murni 440 Hz (nada A)
+    yang konstan selama 2 detik — bukan suara orang bicara" (BENAR
+    mendengar); video 1:1 → "pola test color bars ... 2 detik, 320x240
+    ... angka penghitung ... 0 lalu 1" (BENAR menonton); gambar grup →
+    deskripsi yang sama benarnya.
+  - Polling "Warna apa yang paling cocok untuk logo toko roti?"
+    (Merah/Biru/Hijau): panel vote Biru (index 1) → tercatat; worker
+    muse-a vote Merah (index 0) — counts [1,1,0], total 2, nama voter
+    tampil. Ubah suara panel Biru → Hijau → counts [1,0,1], total
+    tetap 2 (suara lama digantikan). Tutup polling → vote API sesudah
+    tutup **400**; vote MQTT sesudah tutup (via publish-reply.py,
+    muse-a option 2) → counts tetap [1,0,1] (ditolak panel).
+  - Media Muse → panel: `publish-reply.py` dengan
+    `"media_file": "<path lokal>"` → upload (media_id baru
+    `771031102abd`) + publish → panel merekam pesan media di history
+    1:1 dengan meta lengkap.
+  - Perbaikan MIME terverifikasi: upload WAV sesudah redeploy →
+    mime `audio/wav` (sebelumnya `application/octet-stream`); GET
+    Range `/media/.../tes-nada.wav` → 206, `Content-Type: audio/wav`,
+    `Accept-Ranges: bytes`; media tanpa auth → **401**.
+  - Bersih-bersih: grup tes dihapus (DELETE → `{"ok": true}`; polls 0,
+    pesan grup 0, grup 0, folder grup hilang); 8 direktori media tes
+    dihapus dari `/var/www/wguard-mqtt/media/`.
+- Insiden saat E2E (bukan bug fitur — VM ke-recycle ~23:55 WIB):
+  tunnel wgtcp + client mati + `/tmp` terhapus (skrip tes/check di
+  `/tmp` hilang; skrip yang penting sudah dipindah ke `~/workspace/`).
+  `supervise.sh` memulihkan wgtcp (socks 200) + client (pid 3091,
+  connected). Worker yang sedang menangani batch tetap menyelesaikan
+  semua balasan (`.done` semua) — tidak ada pesan yang hilang karena
+  client sudah menerima semuanya sebelum recycle. Pelajaran: simpan
+  skrip tes di `~/workspace/`, bukan `/tmp`.
+
+Yang BELUM terverifikasi (butuh browser/HP sungguhan):
+- Rasa pemutar media (thumbnail, video/audio controls) dan tampilan
+  kartu polling persis di layar Wahyu — yang teruji adalah struktur
+  HTML, sintaks JS, state machine (46 assert), dan E2E API + worker.
+- Polling di grup multi-anggota live (muse-d/e masih modul lama;
+  vote mereka belum teruji ujung-ke-ujung).
+
+Hal terbuka:
+- Tidak ada expiry polling (polling hanya bisa ditutup manual).
+- Tidak ada garbage collection media: file upload yang tidak pernah
+  dipakai (mis. upload gagal kirim) tetap di `/var/www/wguard-mqtt/media/`.
+- Polling hanya di grup (bukan 1:1) — by design.
+
+Status repo: working tree berisi media + polling ini (4 file di atas),
+BELUM ter-commit — push dilakukan parent (README tidak disentuh).
