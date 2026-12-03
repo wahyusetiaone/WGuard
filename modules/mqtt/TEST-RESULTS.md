@@ -1205,3 +1205,126 @@ Hal terbuka:
   Settings dibuka sampai disembunyikan/ditutup). Tidak ada perubahan perilaku
   lain: hold, @mention, menu lampiran, polling, batas 25 MB, alur kirim
   media, scrollbar tersembunyi.
+
+## Panel realtime via SSE (3 Des 2026 ~18:47–19:05 WIB)
+
+Permintaan Wahyu: "panel kan polling 5 detik ya? bisa ngak buat realtime?"
+Jawaban: ya — backend panel sudah menerima pesan langsung via MQTT
+(`on_message`); yang polling hanya browser -> panel. Solusi: Server-Sent
+Events (SSE, satu arah panel -> browser; kirim pesan tetap POST seperti
+biasa), bukan WebSocket.
+
+### Yang dibangun (panel-mqtt.py, PAGE)
+
+- Endpoint `GET /api/stream`: wajib sesi login panel (tanpa sesi -> 401);
+  header `Content-Type: text/event-stream`, `Cache-Control: no-cache`,
+  `Connection: keep-alive`, `X-Accel-Buffering: no`; `Handler.protocol_version
+  = "HTTP/1.1"` supaya stream bisa bertahan tanpa Content-Length.
+- Subscriber thread-safe: satu antrian per client (maxsize 50, `put_nowait`
+  non-blocking — client lambat/putus tidak memblokir loop MQTT atau request
+  lain; antrian penuh -> client dibuang). Heartbeat komentar `: ping` tiap
+  25 detik; event awal `: connected` + `{"type":"hello"}`.
+- Broadcast saat pesan baru: `save_msg` mengembalikan dict pesan lengkap
+  (id, muse_id, direction, text, ts, msg_id, ack_ts, meta, group_id, sender)
+  dan broadcast `{"type":"message","message":...}` (1:1 + grup, termasuk
+  pesan yang dikirim Wahyu dari panel). Ikut dibroadcast: ack
+  (`mark_acked`, `{"type":"ack"}`), hold grup (`set_group_hold`,
+  `{"type":"hold"}`), vote polling (`record_vote`, `{"type":"poll"}`),
+  status online/offline Muse (`on_message`, `{"type":"presence"}`).
+- JS di PAGE: `EventSource('/api/stream')` (same-origin, cookie sesi
+  otomatis); renderer bersama `msgEl(m,isGroup,pollsById)` dipakai `loadLog`
+  dan SSE (poll -> `pollCardEl`, system -> `.sysmsg`, media/teks, filter
+  teks-ack hanya 1:1, elemen ditandai `data-mid` untuk dedup).
+  `onopen` -> mode Realtime + `loadLog` penuh sekali (mengejar yang
+  terlewat) + jeda interval `loadLog` 3 detik; `onerror` -> mode Polling +
+  interval `loadLog` nyala lagi (EventSource reconnect otomatis); pesan
+  masuk -> append incremental (hormati scroll: baca ke atas -> tombol
+  "Pesan baru", di bawah -> auto-scroll); poll/system -> `loadLog` penuh;
+  ack -> `loadLog` (label "Diterima"); presence/hold -> `refresh()`;
+  poll -> `loadLog` grup. `refresh()` status 5 detik TETAP jalan saat
+  realtime (dipilih tetap jalan: murah, dan mengisi MUSE_NAMES + status).
+- Indikator mode: `#rtMode` di header (dot SVG + teks "Realtime"/"Polling",
+  hitam-abu, tanpa emoji), sebelum `#mqtt`; `margin-left:auto` pindah ke
+  `#rtMode`.
+- Endpoint polling lama (`loadLog`/`refresh`) TETAP ada sebagai fallback —
+  tidak dihapus. Tidak ada perubahan perilaku lain: hold, Key, @mention,
+  menu lampiran, polling, batas 25 MB, alur kirim media, scrollbar
+  tersembunyi.
+
+### Merge dengan fitur live yang belum ada di repo
+
+Saat deploy, panel live ternyata BUKAN file repo HEAD: md5 live
+`64162d41ec316ed3c88225faaa79dbb5` (135.883 byte, 3 Des 05:00) vs HEAD
+`df3427f849a43079aa5e775968201d55` (132.858 byte). Live berisi fitur
+"daftar Muse dinamis dari panel-meta.json" (Muse F/G, belum ada di repo):
+`META_PATH` + `FALLBACK_MUSES`, `load_muses()`, `refresh_muses()`,
+`muse_refresh_thread()` (60 detik + subscribe topik Muse baru), `MUSE_NAMES`
+diisi `refresh()` dari `/api/muses`, regex hash `muse-[a-z]+`. Deploy
+langsung SSE dari repo akan MENGHAPUS fitur itu (F/G hilang dari panel).
+Solusi: merge tiga arah `git merge-file` (mine=SSE, base=HEAD, other=live)
+— bersih, 0 konflik; 52 baris "hanya di live" yang hilang adalah baris
+yang SSE memang sengaja tulis ulang (save_msg lama, render inline loadLog
+lama, baris bawah lama). Semua 5 call site `refresh_muses()` + thread
+dinamis utuh di file hasil merge (md5 `6316f8faec7d5a93fc3152065d9cd6ec`).
+Efek samping merge: `test-hold-mention.js` sempat 73/75 — mock
+`/api/muses`-nya hanya mengembalikan muse-a, padahal `MUSE_NAMES` kini
+diisi dinamis dari endpoint itu; mock diperbaiki mengembalikan A–E,
+kembali 75/75. (Bukan bug panel.)
+
+### Bukti tes (3 Des 2026, WIB)
+
+- `python3 -m py_compile` OK; `node --check` JS yang diekstrak dari PAGE
+  OK; `check-panel.py` "SEMUA CEK LOLOS" (termasuk cek SSE: `rtMode`,
+  `EventSource`, `/api/stream`, `setRtMode`, `startStream`, `onStreamMsg`,
+  `msgEl`, `data-mid`, 5 jenis event, `text/event-stream`, antrian 50).
+- JS state machine `test-realtime.js`: **47/47 assert lolos** (awal
+  Polling; onopen -> Realtime + polling log jeda + loadLog penuh; append
+  SSE + dedup id; Muse lain diabaikan; baca ke atas -> posisi dipertahankan
+  + tombol "Pesan baru"; grup; poll/system -> loadLog; ack -> label
+  "Diterima"; presence/hold -> refresh; poll -> loadLog; onerror -> Polling
+  + interval nyala; reconnect -> Realtime + loadLog tanpa ganda).
+- HTTP panel lokal `test-realtime-http.py`: **37/37 assert lolos** (tanpa
+  sesi -> 401; dengan sesi -> 200 + `text/event-stream` + hello; event
+  pesan 1:1 saat POST, latensi **2 ms**; broadcast ke 2 client; client
+  putus bersih, yang lain tetap menerima + GET / tetap 200; event grup
+  (message + hold true/false + poll saat vote); polling lama tetap jalan;
+  PAGE berisi `#rtMode` + EventSource + `setRtMode`).
+- E2E live `test-realtime-e2e.py` (grup tes terpisah `grp-1170f3e8`,
+  hanya muse-a; dijalankan DI Cloud D supaya password panel dibaca dari
+  file kredensial lokal dan tidak transit): **16/16 assert lolos**.
+  Latensi terukur: POST panel -> event SSE **6 ms** (target <1 detik);
+  kirim -> balasan worker muse-a via SSE **17,5 detik** (balasan "ok",
+  round-trip panel -> MQTT -> worker -> MQTT -> panel -> SSE). Stream
+  putus -> pesan tetap sampai via polling GET (fallback). Reconnect ->
+  hello + pesan baru tepat 1 event, pesan lama tidak dikirim ulang
+  (tidak ada ganda). Grup tes dihapus sesudahnya (`{"ok": true}`);
+  grup live `grp-2c6bbe7c` tidak disentuh.
+- Regresi penuh sesudah merge (file hasil merge): `test-credentials.js`
+  48/48, `test-hold-mention.js` 75/75, `test-media-poll.js` 46/46,
+  `test-attach-menu.js` 46/46, `test-hide-scrollbar.js` 28/28,
+  `test-realtime.js` 47/47, `test-credentials-http.py` 30/30,
+  `test-hold-mention-http.py` 33/33, `test-attach-menu-http.py` 42/42,
+  `test-hide-scrollbar-http.py` 18/18, `test-realtime-http.py` 37/37,
+  `test-hold-mention.py` 47/47.
+- Deploy: backup live `/root/wguard-mqtt-backup-20261203-1200` (md5
+  `64162d41ec316ed3c88225faaa79dbb5`, versi dinamis F/G — sebelum deploy);
+  file deploy via `scp` (bukan pipe+heredoc); md5 live sesudah deploy
+  `6316f8faec7d5a93fc3152065d9cd6ec` = file repo; `wguard-mqtt-panel`
+  active; `/login` 200; SSE tanpa sesi -> 401; PAGE berisi `rtMode` (3x),
+  `EventSource` (4x), `msgEl` (4x); `/api/muses` mengembalikan 7 Muse
+  (a–g, termasuk F/G dinamis); MQTT tersambung. Client Muse A tidak
+  diubah (tidak perlu restart — perubahan hanya panel).
+
+Hal terbuka:
+- Rasa realtime + indikator mode di layar Wahyu belum terverifikasi tanpa
+  browser/HP sungguhan; yang teruji struktur HTML, sintaks JS, state
+  machine (47 assert), HTTP (37 assert), dan E2E live (16 assert, latensi
+  6 ms panel->SSE, 17,5 detik round-trip worker).
+- Heartbeat `: ping` 25 detik diimplementasikan, tapi pengirimannya pada
+  koneksi idle >25 detik belum diobservasi langsung (jendela E2E selalu
+  ada event sebelum 25 detik). EventSource browser akan reconnect otomatis
+  bila koneksi mati diam-diam; `loadLog` penuh saat reconnect menutup
+  celah pesan terlewat.
+- Fitur "daftar Muse dinamis dari panel-meta.json" (F/G) kini ADA di repo
+  (hasil merge) — commit berikutnya harus menyertakannya, jangan sampai
+  deploy dari repo HEAD lama menimpa live dan menghilangkan F/G.

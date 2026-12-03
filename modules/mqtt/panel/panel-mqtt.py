@@ -29,6 +29,11 @@ mengikuti gaya panel.py WGuard:
   /root/wguard-mqtt-credentials.txt ditampilkan setelah password panel
   benar (POST /api/credentials, butuh sesi + password, throttle
   5 gagal/5 menit). Kredensial tidak pernah ditulis ke log/DB/repo.
+- Realtime (SSE): browser membuka EventSource ke GET /api/stream; pesan
+  baru (1:1/grup), ack, presence, hold, dan vote polling didorong panel
+  begitu sampai (tanpa nunggu polling 3 detik). Polling loadLog tetap
+  jalan sebagai fallback saat stream putus (interval dijeda saat realtime
+  hidup, nyala lagi saat putus).
 - Status online = MQTT last-will retained di .../status (online/offline)
   + handshake WireGuard terakhir bila `wg show` tersedia.
 
@@ -51,6 +56,7 @@ import io
 import json
 import mimetypes
 import os
+import queue
 import re
 import secrets
 import sqlite3
@@ -64,13 +70,45 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import paho.mqtt.client as mqtt
 
-MUSES = [
+META_PATH = os.environ.get("WGUARD_META_PATH", "/etc/wireguard/panel-meta.json")
+# Fallback bila panel-meta.json tidak bisa dibaca — panel tidak pernah kosong.
+FALLBACK_MUSES = [
     {"id": "muse-a", "name": "Muse A", "ip": "10.200.200.4"},
     {"id": "muse-b", "name": "Muse B", "ip": "10.200.200.5"},
     {"id": "muse-c", "name": "Muse C", "ip": "10.200.200.30"},
     {"id": "muse-d", "name": "Muse D", "ip": "10.200.200.31"},
     {"id": "muse-e", "name": "Muse E", "ip": "10.200.200.32"},
 ]
+
+
+def _muse_id_from_name(name):
+    """'Muse F' -> 'muse-f'; nama lain di-slugify jadi id topik MQTT."""
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "muse"
+
+
+def load_muses():
+    """Daftar Muse DINAMIS dari panel-meta.json (source of truth peer WGuard):
+    semua peer yang namanya diawali 'Muse', diurutkan abjad. Kembalikan None
+    bila file meta tidak bisa dibaca (pemanggil mempertahankan daftar lama)."""
+    try:
+        with open(META_PATH, encoding="utf-8") as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        return None
+    out = []
+    for v in meta.values():
+        if not isinstance(v, dict):
+            continue
+        name = (v.get("name") or "").strip()
+        ip = (v.get("address") or "").strip()
+        if not name.startswith("Muse") or not ip:
+            continue
+        out.append({"id": _muse_id_from_name(name), "name": name, "ip": ip})
+    out.sort(key=lambda m: m["name"])
+    return out
+
+
+MUSES = load_muses() or list(FALLBACK_MUSES)
 MUSE_IDS = {m["id"] for m in MUSES}
 TOPIC_PREFIX = "wguard-mqtt"
 SESSION_TTL = 86400  # 24 jam
@@ -99,10 +137,64 @@ MEDIA_EXTS = {
 # --- state in-memory (diisi thread MQTT) ---
 status = {m["id"]: {"online": False, "last_seen": 0, "last_will": "unknown"} for m in MUSES}
 status_lock = threading.Lock()
+_meta_mtime = None
+
+
+def refresh_muses():
+    """Muat ulang daftar Muse dari panel-meta.json bila filenya berubah
+    (dicek via mtime — murah, aman dipanggil tiap request/pesan). Kembalikan
+    True bila daftar id berubah. Entri status Muse baru dibuat otomatis;
+    Muse yang hilang tidak dihapus dari status (riwayat tetap aman)."""
+    global MUSES, MUSE_IDS, _meta_mtime
+    try:
+        mtime = os.path.getmtime(META_PATH)
+    except OSError:
+        return False
+    if mtime == _meta_mtime:
+        return False
+    _meta_mtime = mtime
+    fresh = load_muses()
+    if not fresh:
+        return False
+    if [m["id"] for m in fresh] == [m["id"] for m in MUSES]:
+        return False
+    MUSES = fresh
+    MUSE_IDS = {m["id"] for m in fresh}
+    with status_lock:
+        for m in fresh:
+            status.setdefault(m["id"], {"online": False, "last_seen": 0, "last_will": "unknown"})
+    return True
 sessions = {}  # token -> expiry
 cred_failures = []  # timestamp percobaan buka Key yang gagal (throttle 5/5 menit)
 mqtt_client = None
 mqtt_connected = False
+
+# --- SSE realtime (panel -> browser) ---
+# Daftar antrian subscriber SSE (satu per tab browser). Broadcast tidak
+# pernah memblokir loop MQTT / request HTTP: antrian berbatas, client
+# lambat (antrian penuh) dibuang.
+sse_clients = []  # list[queue.Queue]
+sse_lock = threading.Lock()
+
+def sse_broadcast(obj):
+    """Kirim satu event JSON ke semua subscriber SSE. Non-blocking:
+    antrian penuh -> client dibuang (lambat/putus)."""
+    try:
+        payload = json.dumps(obj, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return
+    dead = []
+    with sse_lock:
+        for q in sse_clients:
+            try:
+                q.put_nowait(payload)
+            except queue.Full:
+                dead.append(q)
+        for q in dead:
+            try:
+                sse_clients.remove(q)
+            except ValueError:
+                pass
 
 # ---------- kredensial MQTT ----------
 def load_mqtt_cred():
@@ -222,31 +314,44 @@ def _meta_parse(raw):
         return None
 
 def save_msg(muse_id, direction, text, msg_id=None, group_id=None, sender=None, meta=None):
+    """Simpan pesan ke DB dan dorong ke browser lewat SSE (realtime).
+    Kembalikan dict pesan (dipakai event SSE; pemanggil lama mengabaikannya)."""
+    ts = time.time()
     with DB_LOCK:
-        DB.execute("INSERT INTO messages(muse_id,direction,text,msg_id,ts,group_id,sender,meta) VALUES(?,?,?,?,?,?,?,?)",
-                   (muse_id, direction, text, msg_id, time.time(), group_id, sender,
+        cur = DB.execute("INSERT INTO messages(muse_id,direction,text,msg_id,ts,group_id,sender,meta) VALUES(?,?,?,?,?,?,?,?)",
+                   (muse_id, direction, text, msg_id, ts, group_id, sender,
                     _meta_json(meta)))
         DB.commit()
+        mid = cur.lastrowid
+    msg = {"id": mid, "muse_id": muse_id, "direction": direction,
+           "text": text, "ts": ts, "msg_id": msg_id, "ack_ts": None,
+           "meta": meta, "group_id": group_id, "sender": sender}
+    sse_broadcast({"type": "message", "message": msg})
+    return msg
 
 def mark_acked(muse_id, msg_id, ack_ts):
     """Tandai pesan terkirim (direction='out', msg_id cocok) sebagai diterima."""
     with DB_LOCK:
-        DB.execute("UPDATE messages SET ack_ts=? WHERE muse_id=? AND msg_id=? "
+        cur = DB.execute("UPDATE messages SET ack_ts=? WHERE muse_id=? AND msg_id=? "
                    "AND direction='out' AND ack_ts IS NULL",
                    (ack_ts, muse_id, msg_id))
         DB.commit()
+        changed = cur.rowcount
+    if changed:
+        sse_broadcast({"type": "ack", "muse_id": muse_id, "msg_id": msg_id,
+                       "ack_ts": ack_ts})
 
 def get_history(muse_id, limit=100):
     with DB_LOCK:
         rows = DB.execute(
-            "SELECT direction,text,ts,msg_id,ack_ts,meta FROM messages WHERE muse_id=? ORDER BY ts ASC LIMIT ?",
+            "SELECT id,direction,text,ts,msg_id,ack_ts,meta FROM messages WHERE muse_id=? ORDER BY ts ASC LIMIT ?",
             (muse_id, limit)).fetchall()
     out = []
     for r in rows:
-        if r[0] == "in" and is_ack_text(r[1]) is not None:
+        if r[1] == "in" and is_ack_text(r[2]) is not None:
             continue  # lapis kedua: ack tak boleh jadi bubble, apa pun jalurnya
-        out.append({"direction": r[0], "text": r[1], "ts": r[2], "msg_id": r[3],
-                    "ack_ts": r[4], "meta": _meta_parse(r[5])})
+        out.append({"id": r[0], "direction": r[1], "text": r[2], "ts": r[3], "msg_id": r[4],
+                    "ack_ts": r[5], "meta": _meta_parse(r[6])})
     return out
 
 # ---------- grup multi-Muse (generic) ----------
@@ -311,7 +416,10 @@ def set_group_hold(gid, held, by="panel"):
         DB.commit()
         if cur.rowcount == 0:
             return None
-    return get_group(gid)
+    group = get_group(gid)
+    if group is not None:
+        sse_broadcast({"type": "hold", "group_id": gid, "held": bool(held)})
+    return group
 
 def publish_hold_status(group):
     """Publish retained status hold grup ke MQTT (untuk client Muse).
@@ -355,10 +463,10 @@ def delete_group(gid):
 def get_group_history(gid, limit=200):
     with DB_LOCK:
         rows = DB.execute(
-            "SELECT direction,text,ts,msg_id,ack_ts,sender,meta FROM messages "
+            "SELECT id,direction,text,ts,msg_id,ack_ts,sender,meta FROM messages "
             "WHERE group_id=? ORDER BY ts ASC LIMIT ?", (gid, limit)).fetchall()
-    return [{"direction": r[0], "text": r[1], "ts": r[2], "msg_id": r[3],
-             "ack_ts": r[4], "sender": r[5], "meta": _meta_parse(r[6])} for r in rows]
+    return [{"id": r[0], "direction": r[1], "text": r[2], "ts": r[3], "msg_id": r[4],
+             "ack_ts": r[5], "sender": r[6], "meta": _meta_parse(r[7])} for r in rows]
 
 def group_file_path(gid, rel):
     """Jalur file di dalam files/ grup; tolak traversal (../, absolut)."""
@@ -581,6 +689,7 @@ def record_vote(poll_id, voter, option_index):
         DB.execute("INSERT OR REPLACE INTO poll_votes(poll_id, voter, option_index, ts) "
                    "VALUES(?,?,?,?)", (poll_id, voter, option_index, time.time()))
         DB.commit()
+    sse_broadcast({"type": "poll", "group_id": gid, "poll_id": poll_id})
     return True
 
 def close_poll(poll_id):
@@ -705,6 +814,7 @@ def on_connect(client, userdata, flags, rc, properties=None):
     global mqtt_connected
     mqtt_connected = (rc == 0)
     if rc == 0:
+        refresh_muses()
         for m in MUSES:
             client.subscribe(f"{TOPIC_PREFIX}/{m['id']}/out", qos=1)
             client.subscribe(f"{TOPIC_PREFIX}/{m['id']}/status", qos=1)
@@ -717,15 +827,19 @@ def on_connect(client, userdata, flags, rc, properties=None):
 
 def on_message(client, userdata, msg):
     try:
+        refresh_muses()
         parts = msg.topic.split("/")
         payload = msg.payload.decode("utf-8", "replace")
         if len(parts) == 3 and parts[2] == "status":
             mid = parts[1]
             if mid in status:
+                now = time.time()
                 with status_lock:
                     status[mid]["last_will"] = payload
                     status[mid]["online"] = (payload == "online")
-                    status[mid]["last_seen"] = time.time()
+                    status[mid]["last_seen"] = now
+                sse_broadcast({"type": "presence", "muse_id": mid,
+                               "online": payload == "online", "last_seen": now})
             return
         if len(parts) == 3 and parts[2] == "out":
             mid = parts[1]
@@ -815,6 +929,24 @@ def mqtt_thread():
         except Exception:
             time.sleep(5)
 
+def muse_refresh_thread():
+    """Tiap 60 dtk: refresh daftar Muse; bila ada Muse baru, subscribe ke
+    topik out/status-nya supaya pesannya langsung diterima tanpa restart
+    panel. (Muse lama tidak di-unsubscribe — aman.)"""
+    known = {m["id"] for m in MUSES}
+    while True:
+        time.sleep(60)
+        try:
+            refresh_muses()
+            if mqtt_client and mqtt_connected:
+                for m in MUSES:
+                    if m["id"] not in known:
+                        mqtt_client.subscribe(f"{TOPIC_PREFIX}/{m['id']}/out", qos=1)
+                        mqtt_client.subscribe(f"{TOPIC_PREFIX}/{m['id']}/status", qos=1)
+                        known.add(m["id"])
+        except Exception:
+            pass
+
 def publish(muse_id, text, meta=None):
     msg_id = "panel-" + uuid.uuid4().hex[:12]
     payload = {"msg_id": msg_id, "from": "panel",
@@ -884,6 +1016,7 @@ display:flex;flex-direction:column;overflow:hidden}
 a{color:#eee}header{background:#000;padding:14px 20px;display:flex;flex:none;
 gap:12px;align-items:center;border-bottom:1px solid #333}
 header h1{font-size:18px;margin:0}header span{color:#999;font-size:13px}
+#rtMode{display:inline-flex;align-items:center;gap:6px}
 main{flex:1;min-height:0;padding:0;display:flex}
 .shell{display:flex;flex:1;min-height:0;background:#1c1c1c;overflow:hidden}
 #side{width:280px;flex:none;border-right:1px solid #333;overflow-y:auto}
@@ -1104,7 +1237,7 @@ overflow-y:auto;z-index:25;box-shadow:0 8px 24px rgba(0,0,0,.5)}
 </style></head><body>
 <header><span aria-hidden="true">__BOLT__</span><h1>WGuard-MQTT</h1>
 <span class="sub">Panel pusat Muse &mdash; via tunnel WGuard, broker MQTT Cloud D</span>
-<span style="margin-left:auto" id="mqtt">MQTT: ...</span>
+<span style="margin-left:auto" id="rtMode" title="Mode update panel"><span class="dot off"></span><span>Polling</span></span><span id="mqtt">MQTT: ...</span>
 <div class="usermenu"><button id="userBtn" onclick="toggleUserMenu(event)" aria-label="Pengaturan akun" aria-haspopup="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/></svg></button>
 <div class="usermenu-list" id="userMenu">
 <button onclick="openPwModal()">Ubah password</button>
@@ -1209,7 +1342,7 @@ async function api(p,o){const r=await fetch(p,o);if(!r.ok)throw new Error(r.stat
 // Pilihan chat bertahan saat refresh: hash URL diutamakan, lalu localStorage.
 // Hash + localStorage selalu ditulis bersamaan setiap kali pilihan berubah.
 function storedSel(){
-  const h=(location.hash.match(/chat=(muse-[a-e]|group:grp-[0-9a-f]{8})/)||[])[1];
+  const h=(location.hash.match(/chat=(muse-[a-z]+|group:grp-[0-9a-f]{8})/)||[])[1];
   if(h)return h;
   try{return localStorage.getItem('wgm_sel');}catch(e){return null;}
 }
@@ -1233,6 +1366,7 @@ async function refresh(){
   const d=await api('/api/muses');
   document.getElementById('mqtt').textContent='MQTT: '+(d.mqtt?'tersambung':'PUTUS');
   const muses=d.muses.slice().sort((a,b)=>(b.online-a.online)||a.name.localeCompare(b.name));
+  muses.forEach(m=>{MUSE_NAMES[m.id]=m.name;});
   try{groups=(await api('/api/groups')).groups||[];}catch(e){groups=[];}
   const isGroup=sel&&sel.indexOf('group:')===0;
   const gsel=isGroup?sel.slice(6):null;
@@ -1457,7 +1591,7 @@ async function openGroup(id){
   expBack();
   await loadLog();refresh();
 }
-const MUSE_NAMES={'muse-a':'Muse A','muse-b':'Muse B','muse-c':'Muse C','muse-d':'Muse D','muse-e':'Muse E'};
+const MUSE_NAMES={}; // diisi refresh() dari /api/muses — dinamis, bukan hardcode A-E.
 const SVG_INFO='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><line x1="12" y1="11" x2="12" y2="16"/><circle cx="12" cy="8" r="0.5" fill="currentColor"/></svg>';
 const SVG_FOLDER='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>';
 const SVG_FILE='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M13 2v7h7"/></svg>';
@@ -1883,7 +2017,7 @@ function isNearBottom(el){return el.scrollHeight-el.scrollTop-el.clientHeight<=S
 function showNewMsgBtn(on){document.getElementById('newMsgBtn').classList.toggle('show',!!on);}
 function jumpToBottom(){const log=document.getElementById('log');log.scrollTop=log.scrollHeight;newBelow=false;showNewMsgBtn(false);}
 // ---------- @mention + group hold ----------
-// @mention: @all / @muse-a..e (underscore -> hyphen, case-insensitive).
+// @mention: @all / @muse-x (underscore -> hyphen, case-insensitive).
 // Hanya Muse yang disebut yang dibangunkan; pesan tetap tampil di thread.
 // Hold: grup di-hold = tidak ada yang bisa chat sampai dibuka kembali.
 function appendTextWithMentions(el,text){
@@ -1959,6 +2093,48 @@ function insertMention(id){
   inp.value=v.slice(0,at)+'@'+id+' '+v.slice(tokEnd).trimStart();
   hideMentionBox();inp.focus();autoGrow();
 }
+// Satu pesan -> elemen DOM (dipakai loadLog dan append realtime SSE).
+// Bentuk sama persis dengan render loadLog lama; elemen ditandai data-mid
+// (id baris DB) supaya append SSE bisa dedup terhadap hasil loadLog.
+function msgEl(m,isGroup,pollsById){
+  const meta=m.meta||null;
+  if(isGroup&&meta&&meta.kind==='poll'){
+    const el=pollCardEl(m,(pollsById||{})[meta.poll_id]);
+    if(m.id!=null)el.dataset.mid=m.id;
+    return el;
+  }
+  if(isGroup&&meta&&meta.kind==='system'){
+    const el=document.createElement('div');el.className='sysmsg';
+    if(m.id!=null)el.dataset.mid=m.id;
+    const s=document.createElement('span');s.textContent=m.text||'';
+    el.appendChild(s);return el;
+  }
+  if(!isGroup){
+    try{const p=JSON.parse(m.text);if(p&&p.ack==='received'&&p.msg_id)return null;}catch(e){}
+  }
+  const el=document.createElement('div');
+  el.className='msg '+(m.direction==='out'?'out':'in');
+  if(m.id!=null)el.dataset.mid=m.id;
+  if(meta&&meta.kind==='media')el.appendChild(mediaEl(meta));
+  if(m.text){
+    if(isGroup)appendTextWithMentions(el,m.text);
+    else el.appendChild(document.createTextNode(m.text));
+  }
+  const t=document.createElement('span');t.className='t';
+  if(isGroup){
+    const who=m.direction==='out'?'Kamu':(MUSE_NAMES[m.sender]||m.sender||'Muse');
+    t.textContent=who+' — '+new Date(m.ts*1000).toLocaleString('id-ID');
+  } else {
+    t.textContent=(m.direction==='out'?'Kamu':'Muse')+' — '+new Date(m.ts*1000).toLocaleString('id-ID');
+  }
+  el.appendChild(t);
+  if(!isGroup&&m.direction==='out'&&m.ack_ts){
+    const a=document.createElement('span');a.className='t';
+    a.textContent='Diterima • '+new Date(m.ack_ts*1000).toLocaleTimeString('id-ID',{hour:'2-digit',minute:'2-digit'});
+    el.appendChild(a);
+  }
+  return el;
+}
 async function loadLog(force){
   if(!sel)return;
   const log=document.getElementById('log');
@@ -1978,49 +2154,13 @@ async function loadLog(force){
     let pollsById={};
     try{const pd=await api('/api/groups/'+gid+'/polls');(pd.polls||[]).forEach(p=>{pollsById[p.id]=p;});}catch(e){}
     log.innerHTML='';
-    d.messages.forEach(m=>{
-      const meta=m.meta||null;
-      if(meta&&meta.kind==='poll'){
-        log.appendChild(pollCardEl(m,pollsById[meta.poll_id]));
-        return;
-      }
-      if(meta&&meta.kind==='system'){
-        const el=document.createElement('div');el.className='sysmsg';
-        const s=document.createElement('span');s.textContent=m.text||'';
-        el.appendChild(s);log.appendChild(el);return;
-      }
-      const el=document.createElement('div');
-      el.className='msg '+(m.direction==='out'?'out':'in');
-      if(meta&&meta.kind==='media')el.appendChild(mediaEl(meta));
-      if(m.text)appendTextWithMentions(el,m.text);
-      const t=document.createElement('span');t.className='t';
-      const who=m.direction==='out'?'Kamu':(MUSE_NAMES[m.sender]||m.sender||'Muse');
-      t.textContent=who+' — '+new Date(m.ts*1000).toLocaleString('id-ID');
-      el.appendChild(t);
-      log.appendChild(el);
-    });
+    d.messages.forEach(m=>{const el=msgEl(m,true,pollsById);if(el)log.appendChild(el);});
     done();
     return;
   }
   const d=await api('/api/chat/'+sel);
   log.innerHTML='';
-  d.messages.forEach(m=>{
-    try{const p=JSON.parse(m.text);if(p&&p.ack==='received'&&p.msg_id)return;}catch(e){}
-    const el=document.createElement('div');
-    el.className='msg '+(m.direction==='out'?'out':'in');
-    const meta=m.meta||null;
-    if(meta&&meta.kind==='media')el.appendChild(mediaEl(meta));
-    if(m.text)el.appendChild(document.createTextNode(m.text));
-    const t=document.createElement('span');t.className='t';
-    t.textContent=(m.direction==='out'?'Kamu':'Muse')+' — '+new Date(m.ts*1000).toLocaleString('id-ID');
-    el.appendChild(t);
-    if(m.direction==='out'&&m.ack_ts){
-      const a=document.createElement('span');a.className='t';
-      a.textContent='Diterima • '+new Date(m.ack_ts*1000).toLocaleTimeString('id-ID',{hour:'2-digit',minute:'2-digit'});
-      el.appendChild(a);
-    }
-    log.appendChild(el);
-  });
+  d.messages.forEach(m=>{const el=msgEl(m,false);if(el)log.appendChild(el);});
   done();
 }
 const inp=document.getElementById('inp');
@@ -2173,7 +2313,88 @@ async function sendBroadcast(){
 }
 document.getElementById('log').addEventListener('scroll',()=>{const log=document.getElementById('log');if(isNearBottom(log)){newBelow=false;showNewMsgBtn(false);}});
 renderExpMenu();
-refresh();setInterval(refresh,5000);setInterval(loadLog,3000);
+// ---------- Realtime SSE (panel -> browser) ----------
+// Pesan baru didorong panel lewat EventSource begitu sampai di panel
+// (tanpa nunggu polling 3 detik). Polling loadLog tetap ada sebagai
+// fallback: saat stream hidup, interval loadLog 3 detik dijeda;
+// saat stream putus, polling nyala lagi. refresh() status 5 detik
+// tetap jalan di kedua mode.
+let rtOn=false,rtEs=null,loadLogTimer=null,refreshTimer=null;
+function setRtMode(on){
+  rtOn=on;
+  const el=document.getElementById('rtMode');
+  if(el){
+    const dot=el.querySelector('.dot');
+    if(dot)dot.className='dot '+(on?'on':'off');
+    const tx=el.querySelector('span:last-child');
+    if(tx)tx.textContent=on?'Realtime':'Polling';
+  }
+  if(on){
+    if(loadLogTimer){clearInterval(loadLogTimer);loadLogTimer=null;}
+  } else if(!loadLogTimer){
+    loadLogTimer=setInterval(loadLog,3000);
+  }
+}
+function startStream(){
+  if(typeof EventSource==='undefined')return;
+  if(rtEs)return;
+  const es=new EventSource('/api/stream');
+  rtEs=es;
+  es.onopen=()=>{
+    const wasOff=!rtOn;
+    setRtMode(true);
+    // Reconnect (atau konek pertama): loadLog penuh sekali untuk
+    // mengejar pesan yang terlewat saat stream putus.
+    if(wasOff)loadLog();
+  };
+  es.onmessage=(ev)=>{
+    let d=null;
+    try{d=JSON.parse(ev.data);}catch(e){return;}
+    if(!d||!d.type)return;
+    if(d.type==='message')onStreamMsg(d.message);
+    else if(d.type==='ack'){
+      if(sel&&sel.indexOf('group:')!==0&&d.muse_id===sel)loadLog();
+    }
+    else if(d.type==='presence'||d.type==='hold')refresh();
+    else if(d.type==='poll'){
+      if(sel&&sel.indexOf('group:')===0&&d.group_id===sel.slice(6))loadLog();
+    }
+  };
+  es.onerror=()=>{
+    // Stream putus: kembali ke polling (loadLog 3 detik nyala lagi).
+    // EventSource reconnect otomatis; onopen nanti menyalakan lagi
+    // mode realtime + loadLog penuh.
+    setRtMode(false);
+  };
+}
+// Tambah satu pesan SSE ke log (tanpa reload penuh). Dedup by id:
+// pesan yang sudah ada (mis. dari loadLog sesudah kirim) tidak ditambah.
+function onStreamMsg(m){
+  if(!m||!sel)return;
+  const isGroup=sel.indexOf('group:')===0;
+  if(isGroup){if(m.group_id!==sel.slice(6))return;}
+  else{if(m.muse_id!==sel)return;}
+  const log=document.getElementById('log');
+  if(m.id!=null&&log.querySelector('[data-mid="'+m.id+'"]'))return;
+  const meta=m.meta||null;
+  if(meta&&(meta.kind==='poll'||meta.kind==='system')){
+    // Poll & pengumuman sistem butuh data terbaru (hasil polling,
+    // status hold): render ulang penuh.
+    loadLog();
+    if(meta.kind==='system')refresh();
+    return;
+  }
+  const wasNearBottom=isNearBottom(log);
+  const prevTop=log.scrollTop;
+  const el=msgEl(m,isGroup);
+  if(!el)return;
+  log.appendChild(el);
+  logMsgCount=log.childElementCount;
+  if(wasNearBottom){log.scrollTop=log.scrollHeight;newBelow=false;}
+  else{log.scrollTop=prevTop;newBelow=true;}
+  showNewMsgBtn(newBelow);
+}
+refresh();refreshTimer=setInterval(refresh,5000);loadLogTimer=setInterval(loadLog,3000);startStream();
 </script></body></html>""".replace("__BOLT__", SVG_BOLT)
 
 LOGIN_PAGE = """<!DOCTYPE html><html lang="id"><head><meta charset="utf-8">
@@ -2192,6 +2413,11 @@ placeholder="Password panel" autofocus autocomplete="current-password">
 
 # ---------- HTTP ----------
 class Handler(BaseHTTPRequestHandler):
+    # HTTP/1.1 supaya koneksi SSE (/api/stream) bisa bertahan tanpa
+    # Content-Length (stream ditutup saat client putus). Semua respons
+    # biasa tetap mengirim Content-Length lewat _send.
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, *a):
         pass
 
@@ -2264,7 +2490,48 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": err}, 400)
         return self._json({"ok": True, "media": meta})
 
+    def _handle_stream(self):
+        """SSE realtime panel -> browser. Satu thread per client
+        (ThreadingHTTPServer). Heartbeat komentar tiap 25 detik supaya
+        koneksi tidak mati diam-diam. Client putus/lambat dibuang tanpa
+        mengganggu client lain atau loop MQTT."""
+        q = queue.Queue(maxsize=50)
+        with sse_lock:
+            sse_clients.append(q)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            self.wfile.write(b": connected\n\n")
+            self.wfile.write(b'data: {"type":"hello"}\n\n')
+            self.wfile.flush()
+            while True:
+                try:
+                    payload = q.get(timeout=25)
+                except queue.Empty:
+                    try:
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        break
+                    continue
+                try:
+                    self.wfile.write(("data: " + payload + "\n\n").encode())
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    break
+        finally:
+            with sse_lock:
+                try:
+                    sse_clients.remove(q)
+                except ValueError:
+                    pass
+
     def do_GET(self):
+        refresh_muses()
         u = urlparse(self.path)
         if u.path == "/login":
             page = LOGIN_PAGE
@@ -2292,6 +2559,12 @@ class Handler(BaseHTTPRequestHandler):
             if not target or not os.path.isfile(target):
                 return self._json({"error": "file tidak ditemukan"}, 404)
             return self._send_media(target)
+        if u.path == "/api/stream":
+            # SSE realtime: butuh sesi login (401, bukan redirect — EventSource
+            # tidak bisa login lewat redirect ke halaman HTML).
+            if not authed(self):
+                return self._json({"error": "unauthorized"}, 401)
+            return self._handle_stream()
         if not authed(self):
             return self._send(302, "", extra={"Location": "/login"})
         if u.path == "/":
@@ -2367,6 +2640,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"error": "not found"}, 404)
 
     def do_POST(self):
+        refresh_muses()
         u = urlparse(self.path)
         length = int(self.headers.get("Content-Length") or 0)
         if u.path == "/api/upload" and length > MEDIA_MAX_BYTES + 1024 * 1024:
@@ -2545,6 +2819,7 @@ def serve(host):
 
 if __name__ == "__main__":
     threading.Thread(target=mqtt_thread, daemon=True).start()
+    threading.Thread(target=muse_refresh_thread, daemon=True).start()
     threads = []
     for h in LISTEN_HOSTS:
         h = h.strip()
