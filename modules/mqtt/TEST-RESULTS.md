@@ -1132,3 +1132,76 @@ Hal terbuka:
   halaman Settings dibuka sampai disembunyikan/ditinggalkan); tidak ada
   perubahan perilaku lain: hold, @mention, menu lampiran, polling,
   batas 25 MB, dan alur kirim media tidak berubah.
+
+## Key pindah ke modal Settings di menu Account (3 Des 2026 ~08:46–09:00 WIB)
+
+Koreksi Wahyu: letak Key bukan di Explorer > Settings, melainkan di menu
+Account (di sebelah tombol keluar), sebagai item "Settings" yang isinya Key.
+
+### Yang diubah
+- Bagian Key dihapus dari halaman Explorer > Settings (`renderExpSettings`
+  kini hanya berisi kontrol Hold + penjelasan; tidak ada lagi `keyHead`,
+  `keyCreds`, atau `keyPwBox` di fungsi itu). Kontrol Hold tetap di sana.
+- Menu Account (header panel, `.usermenu-list`): item baru "Settings" (ikon
+  gear SVG, class `umItem`, di antara "Ubah password" dan "Keluar").
+- Klik "Settings" membuka modal baru `#settingsModal` (judul "Settings",
+  isi `#settingsKeyBody`, tombol "Tutup"). Isinya bagian Key dengan alur
+  yang sama seperti sebelumnya: terkunci secara default (kredensial TIDAK
+  ada di DOM sebelum dibuka), kolom password + tombol "Buka" ->
+  `POST /api/credentials`, sesudah benar tampil label+nilai + tombol
+  "Salin" per baris + "Sembunyikan". Tutup modal (tombol Tutup, klik
+  backdrop, atau Escape) -> auto-relock + isi modal dibersihkan dari DOM.
+- Endpoint `POST /api/credentials` TIDAK berubah (sesi login, check_password
+  yang sama, throttle 5 gagal/5 menit -> 429, baca file saat request).
+  File kredensial di Cloud D tidak dipindah/dihapus.
+- Refresh 5 detik (`renderExplorerCurrent`) tidak lagi punya focus guard
+  untuk `#keyPw` (tidak ada input password di Explorer Settings) dan tidak
+  menyentuh modal yang sedang dibuka. Auto-relock lama saat pindah halaman
+  Explorer dihapus (relock kini terjadi saat modal ditutup).
+
+### Bukti tes
+- Statis: `check-panel.py` SEMUA LOLOS (py_compile, node --check, HTML 0
+  error/0 tak tertutup, id kunci 1x termasuk `settingsModal` +
+  `settingsKeyBody`; string `openSettingsModal`/`closeSettingsModal`/
+  `renderSettingsKey`/`umItem` ada; `renderExpSettings` tanpa `keyHead`/
+  `keyCreds`/`keyPwBox`, tetap berisi `holdToggle`).
+- JS state machine `test-credentials.js`: **48/48 assert, 0 gagal** — modal
+  terbuka dari menu Account, terkunci default (nilai palsu TIDAK ada di DOM),
+  kolom password, password salah -> error + tetap tersembunyi, password benar
+  -> tampil + 4 tombol Salin + Sembunyikan, salin (fallback execCommand +
+  label Disalin), Sembunyikan -> terkunci lagi, tutup modal -> relock
+  (isi modal dibersihkan dari DOM) + buka lagi tetap terkunci, Key TIDAK ada
+  di Explorer > Settings (hanya Hold), refresh tidak mereset modal yang
+  sedang dibuka.
+- HTTP panel lokal `test-credentials-http.py`: **30/30 assert, 0 gagal** —
+  unit `read_cred_txt`, tanpa sesi -> 401, password salah -> 401 + body tanpa
+  nilai palsu, password benar -> 200 + cocok dengan file palsu, PAGE default
+  tanpa nilai/path file, PAGE berisi `settingsModal` + item Settings di menu
+  Account, `renderExpSettings` tanpa Key, throttle 5 gagal -> 429.
+- Regresi: `test-hold-mention.js` 75/75, `test-media-poll.js` 46/46,
+  `test-attach-menu.js` 46/46, `test-hide-scrollbar.js` 28/28,
+  `test-hold-mention.py` 47/47, `test-attach-menu-http.py` 42/42,
+  `test-hide-scrollbar-http.py` 18/18, `test-hold-mention-http.py` 33/33.
+- E2E live (API panel langsung, password dibaca transient dari file
+  kredensial di Cloud D via SSH ke variabel, tidak pernah di-print): login
+  200; password salah -> 401 "Password salah.", nilai tidak bocor di body;
+  password benar -> 200, kredensial COCOK dengan file (4 entri); GET / 200,
+  `settingsModal` + `openSettingsModal` ada, nilai tidak bocor di PAGE.
+  Grup live `grp-2c6bbe7c` tidak disentuh (held=1, 63 pesan, 0 polls).
+- Deploy: backup `/root/wguard-mqtt-backup-20261203-key-account/`; panel
+  live md5 `df3427f849a43079aa5e775968201d55` = file repo; `wguard-mqtt-panel`
+  active; `/login` 200; client Muse A tidak diubah (pid 40408, tetap
+  terhubung). Catatan deploy: percobaan pertama memakai pola
+  `cat file | ssh ... 'bash -s'` + heredoc sempat merusak file live
+  (stdin pipe tertimpa heredoc, file jadi 5 baris) — file dipulihkan via
+  `scp` (bukan pipe+heredoc), lalu restart + verifikasi md5. Jangan pakai
+  pola `cat | ssh 'bash -s'` + heredoc bersamaan.
+
+Hal terbuka:
+- Rasa item Settings di menu Account + modal Key di layar Wahyu belum
+  terverifikasi tanpa browser/HP sungguhan; yang teruji struktur HTML,
+  sintaks JS, state machine (48 assert), HTTP (30 assert), dan E2E API live.
+- Tidak ada auto-relock berbasis waktu (kredensial tetap tampil selama modal
+  Settings dibuka sampai disembunyikan/ditutup). Tidak ada perubahan perilaku
+  lain: hold, @mention, menu lampiran, polling, batas 25 MB, alur kirim
+  media, scrollbar tersembunyi.

@@ -6,7 +6,7 @@ mengikuti gaya panel.py WGuard:
 - Listen HANYA 10.200.200.1:8090 + 127.0.0.1:8090 (tunnel). TIDAK publik.
 - Auth: password + session cookie (PBKDF2-HMAC-SHA256, pola panel WG).
 - Menu user (pojok kanan atas): logo SVG user -> dropdown "Ubah password"
-  + "Keluar". Ubah password: POST /api/change-password (butuh login),
+  + "Settings" + "Keluar". Ubah password: POST /api/change-password (butuh login),
   cek password lama, baru >= 8 karakter + konfirmasi cocok, simpan
   hash baru ke panel-auth.json (600, atomik) dan cabut semua sesi.
 - Desain Wahyu: SVG saja sebagai ikon (tanpa ASCII/emoji), grid kartu
@@ -25,10 +25,10 @@ mengikuti gaya panel.py WGuard:
   Grup bisa di-hold (held=1: chat dijeda; status retained di
   wguard-mqtt/group/<id>/status). Pesan grup bisa @mention (@all /
   @muse-x — hanya Muse yang disebut yang dibangunkan).
-- Bagian Key di Explorer > Settings: isi /root/wguard-mqtt-credentials.txt
-  ditampilkan setelah password panel benar (POST /api/credentials, butuh
-  sesi + password, throttle 5 gagal/5 menit). Kredensial tidak pernah
-  ditulis ke log/DB/repo.
+- Bagian Key di modal Settings (menu Account, di sebelah Keluar): isi
+  /root/wguard-mqtt-credentials.txt ditampilkan setelah password panel
+  benar (POST /api/credentials, butuh sesi + password, throttle
+  5 gagal/5 menit). Kredensial tidak pernah ditulis ke log/DB/repo.
 - Status online = MQTT last-will retained di .../status (online/offline)
   + handshake WireGuard terakhir bila `wg show` tersedia.
 
@@ -1025,6 +1025,8 @@ overflow:hidden;z-index:30;box-shadow:0 8px 24px rgba(0,0,0,.5)}
 background:none;border:0;color:#eee;font-size:14px;padding:10px 14px;
 cursor:pointer;text-decoration:none;font-family:inherit;border-radius:0}
 .usermenu-list a:hover,.usermenu-list button:hover{background:#2a2a2a}
+.usermenu-list button.umItem{display:flex;align-items:center;gap:8px}
+.usermenu-list button.umItem .mi{display:flex}
 .modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:none;
 align-items:center;justify-content:center;z-index:40;padding:16px}
 .modal.open{display:flex}
@@ -1106,6 +1108,7 @@ overflow-y:auto;z-index:25;box-shadow:0 8px 24px rgba(0,0,0,.5)}
 <div class="usermenu"><button id="userBtn" onclick="toggleUserMenu(event)" aria-label="Pengaturan akun" aria-haspopup="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/></svg></button>
 <div class="usermenu-list" id="userMenu">
 <button onclick="openPwModal()">Ubah password</button>
+<button class="umItem" onclick="openSettingsModal()"><span class="mi"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span><span>Settings</span></button>
 <a href="/logout">Keluar</a>
 </div></div></header>
 <main>
@@ -1192,6 +1195,14 @@ overflow-y:auto;z-index:25;box-shadow:0 8px 24px rgba(0,0,0,.5)}
 <p class="err" id="pollErr"></p>
 <div class="actions"><button class="ghost" onclick="closePollModal()">Batal</button>
 <button onclick="submitPoll()">Buat polling</button></div>
+</div></div>
+<div class="modal" id="settingsModal"><div class="box" style="max-width:520px">
+<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+<h3>Settings</h3>
+<button class="ghost" onclick="closeSettingsModal()" aria-label="Tutup" style="flex:none;padding:8px;display:flex"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+</div>
+<div id="settingsKeyBody"></div>
+<div class="actions"><button class="ghost" onclick="closeSettingsModal()">Tutup</button></div>
 </div></div>
 <script>
 async function api(p,o){const r=await fetch(p,o);if(!r.ok)throw new Error(r.status);return r.json();}
@@ -1331,7 +1342,7 @@ window.addEventListener('resize',()=>{
     if(narrow)filesOpen=false;else filesOpen=filesOpenStored();
     applyFilesPanel();}
 });
-document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeDrawer();closeFilesDrawer();closeUserMenu();closePwModal();closeGroupModal();closeFileModal();closePollModal();closeAttachMenu();}});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeDrawer();closeFilesDrawer();closeUserMenu();closePwModal();closeGroupModal();closeFileModal();closePollModal();closeSettingsModal();closeAttachMenu();}});
 function toggleUserMenu(e){
   e.stopPropagation();
   document.getElementById('userMenu').classList.toggle('open');
@@ -1356,10 +1367,67 @@ function openPwModal(){
   document.getElementById('pwCur').focus();
 }
 function closePwModal(){document.getElementById('pwModal').classList.remove('open');}
+function openSettingsModal(){
+  closeUserMenu();
+  renderSettingsKey();
+  document.getElementById('settingsModal').classList.add('open');
+}
+function closeSettingsModal(){
+  document.getElementById('settingsModal').classList.remove('open');
+  // Tutup modal -> kunci lagi Key + bersihkan isi modal dari DOM.
+  keyCreds=null;keyPwOpen=false;keyErr='';
+  const b=document.getElementById('settingsKeyBody');if(b)b.innerHTML='';
+}
+// Isi modal Settings: bagian Key (kredensial global) — terkunci secara
+// default; kredensial TIDAK ada di DOM sebelum dibuka dengan password panel.
+function renderSettingsKey(){
+  const box=document.getElementById('settingsKeyBody');if(!box)return;box.innerHTML='';
+  const kh=document.createElement('div');kh.className='keyHead';
+  const kic=document.createElement('span');kic.innerHTML=SVG_KEY;kh.appendChild(kic);
+  const kt=document.createElement('span');kt.textContent='Key';kh.appendChild(kt);
+  box.appendChild(kh);
+  const knote=document.createElement('p');knote.className='setNote';
+  knote.textContent='Kredensial global — sama untuk semua grup.';
+  box.appendChild(knote);
+  if(!keyCreds){
+    const row=document.createElement('div');row.className='setRow';
+    const lab=document.createElement('span');lab.className='setLabel';
+    lab.textContent='Kredensial';row.appendChild(lab);
+    const btn=document.createElement('button');btn.id='keyUnlockBtn';btn.className='ghost';
+    btn.textContent='Lihat kredensial';btn.onclick=()=>showKeyPw();
+    row.appendChild(btn);box.appendChild(row);
+    const pwBox=document.createElement('div');pwBox.id='keyPwBox';pwBox.style.display='none';
+    box.appendChild(pwBox);
+    if(keyPwOpen)buildKeyPwBox(pwBox);
+    if(keyErr){
+      const e=document.createElement('p');e.className='keyErr';e.textContent=keyErr;
+      box.appendChild(e);
+    }
+  }else{
+    keyCreds.forEach(c=>{
+      const row=document.createElement('div');row.className='keyRow';
+      const lab=document.createElement('span');lab.className='keyLabel';
+      lab.textContent=c.label;row.appendChild(lab);
+      const val=document.createElement('span');val.className='keyVal';
+      val.textContent=c.value;row.appendChild(val);
+      const cp=document.createElement('button');cp.className='ghost';cp.textContent='Salin';
+      cp.onclick=()=>copyKeyVal(c.value,cp);row.appendChild(cp);
+      box.appendChild(row);
+    });
+    const row=document.createElement('div');row.className='setRow';
+    const lab=document.createElement('span');lab.className='setLabel';
+    lab.textContent='';row.appendChild(lab);
+    const btn=document.createElement('button');btn.id='keyLockBtn';btn.className='ghost';
+    btn.textContent='Sembunyikan';
+    btn.onclick=()=>{keyCreds=null;keyPwOpen=false;keyErr='';renderSettingsKey();};
+    row.appendChild(btn);box.appendChild(row);
+  }
+}
 document.getElementById('pwModal').addEventListener('click',e=>{if(e.target.id==='pwModal')closePwModal();});
 document.getElementById('groupModal').addEventListener('click',e=>{if(e.target.id==='groupModal')closeGroupModal();});
 document.getElementById('fileModal').addEventListener('click',e=>{if(e.target.id==='fileModal')closeFileModal();});
 document.getElementById('pollModal').addEventListener('click',e=>{if(e.target.id==='pollModal')closePollModal();});
+document.getElementById('settingsModal').addEventListener('click',e=>{if(e.target.id==='settingsModal')closeSettingsModal();});
 async function submitPw(){
   const err=document.getElementById('pwErr');
   const cur=document.getElementById('pwCur').value;
@@ -1449,9 +1517,6 @@ function renderExpMenu(){
   });
 }
 function expOpen(page){
-  // Tinggalkan halaman Settings -> kunci lagi Key (kredensial tidak
-  // menetap di DOM).
-  if(page!=='settings'){keyCreds=null;keyPwOpen=false;keyErr='';}
   expPage=page;
   document.getElementById('explorer').classList.add('page');
   document.getElementById('expDetails').classList.toggle('on',page==='details');
@@ -1465,7 +1530,6 @@ function expOpen(page){
 }
 function expBack(){
   expPage=null;
-  keyCreds=null;keyPwOpen=false;keyErr='';
   document.getElementById('explorer').classList.remove('page');
 }
 function renderExplorerCurrent(){
@@ -1476,12 +1540,7 @@ function renderExplorerCurrent(){
   if(!currentGroup)return;
   if(expPage==='details')renderExpDetails();
   else if(expPage==='members')renderExpMembers();
-  else if(expPage==='settings'){
-    // Jangan render ulang saat password Key sedang diketik, supaya
-    // ketikan tidak hilang tiap refresh 5 detik.
-    const a=document.activeElement;
-    if(!(a&&a.id==='keyPw'))renderExpSettings();
-  }
+  else if(expPage==='settings')renderExpSettings();
 }
 function renderExpDetails(){
   const g=currentGroup;if(!g)return;
@@ -1517,48 +1576,6 @@ function renderExpSettings(){
   const note=document.createElement('p');note.className='setNote';
   note.textContent='Saat di-hold, tidak ada yang bisa chat di grup ini sampai dibuka kembali.';
   box.appendChild(note);
-  // Bagian Key (kredensial global) — terkunci secara default; kredensial
-  // TIDAK ada di DOM sebelum dibuka dengan password panel.
-  const kh=document.createElement('div');kh.className='keyHead';
-  const kic=document.createElement('span');kic.innerHTML=SVG_KEY;kh.appendChild(kic);
-  const kt=document.createElement('span');kt.textContent='Key';kh.appendChild(kt);
-  box.appendChild(kh);
-  const knote=document.createElement('p');knote.className='setNote';
-  knote.textContent='Kredensial global — sama untuk semua grup.';
-  box.appendChild(knote);
-  if(!keyCreds){
-    const row=document.createElement('div');row.className='setRow';
-    const lab=document.createElement('span');lab.className='setLabel';
-    lab.textContent='Kredensial';row.appendChild(lab);
-    const btn=document.createElement('button');btn.id='keyUnlockBtn';btn.className='ghost';
-    btn.textContent='Lihat kredensial';btn.onclick=()=>showKeyPw();
-    row.appendChild(btn);box.appendChild(row);
-    const pwBox=document.createElement('div');pwBox.id='keyPwBox';pwBox.style.display='none';
-    box.appendChild(pwBox);
-    if(keyPwOpen)buildKeyPwBox(pwBox);
-    if(keyErr){
-      const e=document.createElement('p');e.className='keyErr';e.textContent=keyErr;
-      box.appendChild(e);
-    }
-  }else{
-    keyCreds.forEach(c=>{
-      const row=document.createElement('div');row.className='keyRow';
-      const lab=document.createElement('span');lab.className='keyLabel';
-      lab.textContent=c.label;row.appendChild(lab);
-      const val=document.createElement('span');val.className='keyVal';
-      val.textContent=c.value;row.appendChild(val);
-      const cp=document.createElement('button');cp.className='ghost';cp.textContent='Salin';
-      cp.onclick=()=>copyKeyVal(c.value,cp);row.appendChild(cp);
-      box.appendChild(row);
-    });
-    const row=document.createElement('div');row.className='setRow';
-    const lab=document.createElement('span');lab.className='setLabel';
-    lab.textContent='';row.appendChild(lab);
-    const btn=document.createElement('button');btn.id='keyLockBtn';btn.className='ghost';
-    btn.textContent='Sembunyikan';
-    btn.onclick=()=>{keyCreds=null;keyPwOpen=false;keyErr='';renderExpSettings();};
-    row.appendChild(btn);box.appendChild(row);
-  }
 }
 function buildKeyPwBox(pwBox){
   pwBox.innerHTML='';pwBox.style.display='flex';
@@ -1587,7 +1604,7 @@ async function unlockKey(){
     keyCreds=null;keyPwOpen=true;
     keyErr=(e&&e.message==='401')?'Password salah.':'Gagal membuka kredensial.';
   }
-  renderExpSettings();
+  renderSettingsKey();
 }
 function copyKeyVal(v,btn){
   const done=()=>{if(btn){btn.textContent='Disalin';
@@ -2391,7 +2408,7 @@ class Handler(BaseHTTPRequestHandler):
             sessions.clear()  # semua sesi lama tidak berlaku lagi
             return self._json({"ok": True})
         if u.path == "/api/credentials":
-            # Lihat kredensial (Explorer > Settings, bagian Key): butuh sesi
+            # Lihat kredensial (modal Settings di menu Account, bagian Key): butuh sesi
             # login (dicek di atas) + password panel sekali lagi. Throttle:
             # maks 5 percobaan gagal per 5 menit. Error generik, tanpa
             # petunjuk. Nilai kredensial tidak pernah di-log.
