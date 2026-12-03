@@ -88,6 +88,7 @@ MEDIA_EXTS = {
     "image": {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg"},
     "video": {".mp4", ".webm", ".mov", ".mkv", ".avi"},
     "audio": {".mp3", ".wav", ".ogg", ".oga", ".m4a", ".flac", ".opus"},
+    "doc": {".pdf", ".doc", ".docx", ".txt", ".xls", ".xlsx", ".ppt", ".pptx"},
 }
 
 # --- state in-memory (diisi thread MQTT) ---
@@ -371,12 +372,15 @@ def list_group_files(gid):
                         "size": os.path.getsize(full)})
     return out
 
-# ---------- media (gambar/video/audio) ----------
+# ---------- media (gambar/video/audio/dokumen) ----------
 # Media TIDAK dikirim biner lewat MQTT: file di-upload dulu ke panel
 # (HTTP, disimpan di MEDIA_DIR/<id>/), yang lewat MQTT hanya referensi
 # (meta: kind, media_url, media_path, filename, size, mime). Batas 25 MB.
+# "doc" = dokumen (pdf/doc/xls/ppt/txt) — dikirim sebagai kartu file,
+# bukan preview inline. Audio ada di menu lampiran panel (accept audio/*)
+# dan tetap bisa dikirim Muse via publish-reply.
 def media_kind_for(filename, mime):
-    """Kembalikan 'image'/'video'/'audio' atau None bila tidak didukung."""
+    """Kembalikan 'image'/'video'/'audio'/'doc' atau None bila tidak didukung."""
     ext = os.path.splitext(filename or "")[1].lower()
     for kind, exts in MEDIA_EXTS.items():
         if ext in exts:
@@ -385,6 +389,11 @@ def media_kind_for(filename, mime):
     for kind in ("image", "video", "audio"):
         if mime.startswith(kind + "/"):
             return kind
+    if mime in ("application/pdf", "application/msword",
+                "application/vnd.ms-excel", "application/vnd.ms-powerpoint",
+                "text/plain") or mime.startswith(
+                    "application/vnd.openxmlformats-officedocument"):
+        return "doc"
     return None
 
 # Peta MIME cadangan: mimetypes di Cloud D tidak kenal .wav/.mp4 (dan
@@ -399,6 +408,12 @@ MEDIA_MIME = {
     ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg",
     ".oga": "audio/ogg", ".m4a": "audio/mp4", ".flac": "audio/flac",
     ".opus": "audio/opus",
+    ".pdf": "application/pdf", ".doc": "application/msword",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".txt": "text/plain", ".xls": "application/vnd.ms-excel",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".ppt": "application/vnd.ms-powerpoint",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 }
 
 def mime_for(filename, mime=""):
@@ -422,7 +437,7 @@ def save_media_bytes(data, filename, mime):
     Kembalikan (meta, None) bila sukses, (None, pesan_error) bila gagal."""
     kind = media_kind_for(filename, mime)
     if kind is None:
-        return None, "jenis file tidak didukung (hanya gambar, video, audio)"
+        return None, "jenis file tidak didukung (hanya gambar, video, audio, dokumen)"
     if len(data) > MEDIA_MAX_BYTES:
         return None, "file maksimal 25 MB"
     mid = uuid.uuid4().hex[:12]
@@ -985,10 +1000,24 @@ border-radius:8px;padding:8px 10px;margin:0 0 8px;font-size:13px;color:#ccc}
 #attachBar button{background:none;border:0;color:#999;cursor:pointer;padding:4px;display:flex;flex:none}
 #attachBar button:hover{color:#fff}
 #attachBtn{flex:none;padding:10px;display:flex;align-items:center;justify-content:center}
-#pollBtn{flex:none;padding:10px 14px}
+#attachWrap{position:relative;flex:none;display:flex}
+#attachMenu{display:none;position:absolute;left:0;bottom:calc(100% + 6px);
+background:#1c1c1c;border:1px solid #444;border-radius:8px;min-width:150px;
+overflow:hidden;z-index:30;box-shadow:0 8px 24px rgba(0,0,0,.5)}
+#attachMenu.open{display:block}
+#attachMenu .amItem{display:flex;align-items:center;gap:10px;width:100%;
+text-align:left;background:none;border:0;color:#eee;font-size:14px;
+padding:10px 14px;cursor:pointer;font-family:inherit}
+#attachMenu .amItem:hover{background:#2a2a2a}
+#attachMenu .amItem svg{flex:none}
 .mediaWrap{margin:4px 0}
 .mediaImg{max-width:100%;max-height:320px;border-radius:8px;display:block}
 .mediaMeta{font-size:12px;color:#999;margin-top:4px}
+.docCard{display:flex;align-items:center;gap:10px;background:#222;border:1px solid #444;
+border-radius:8px;padding:10px 12px;margin:4px 0;max-width:92%;text-decoration:none;color:#eee}
+.docCard:hover{background:#2a2a2a}
+.docCard .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.docCard .sz{color:#999;font-size:12px;flex:none}
 .pollCard{margin:8px 0;max-width:92%;padding:10px 12px;border-radius:8px;font-size:14px;
 background:#222;border:1px solid #444}
 .pollQ{font-weight:700}
@@ -1046,8 +1075,7 @@ overflow-y:auto;z-index:25;box-shadow:0 8px 24px rgba(0,0,0,.5)}
 <div id="attachBar"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="flex:none"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg><span class="nm" id="attachName"></span><span class="sz" id="attachSize"></span><span class="err" id="attachErr"></span><button onclick="clearAttach()" aria-label="Hapus lampiran"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
 <div class="holdNotice" id="holdNotice"><span class="txt">Grup sedang di-hold — tidak ada yang bisa chat.</span><button class="ghost" onclick="toggleHold()">Buka hold</button></div>
 <p id="sendErr"></p>
-<div class="row"><button id="attachBtn" class="ghost" onclick="onAttachClick()" aria-label="Lampirkan file" title="Lampirkan gambar, video, atau audio (maks 25 MB)"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button><input type="file" id="fileInput" accept="image/*,video/*,audio/*" style="display:none"><div id="inputWrap"><div id="mentionBox"></div><textarea id="inp" rows="1" placeholder="Tulis pesan ke Muse ini..." autocomplete="off"></textarea></div>
-<button id="pollBtn" class="ghost" onclick="openPollModal()" style="display:none" title="Buat polling di grup ini">Polling</button>
+<div class="row"><div id="attachWrap"><button id="attachBtn" class="ghost" onclick="toggleAttachMenu(event)" aria-label="Lampirkan file" aria-haspopup="true" title="Lampirkan file (maks 25 MB)"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button><div id="attachMenu" role="menu"><button class="amItem" data-kind="image" onclick="attachMenuPick('image')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg><span>Image</span></button><button class="amItem" data-kind="video" onclick="attachMenuPick('video')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg><span>Video</span></button><button class="amItem" data-kind="audio" onclick="attachMenuPick('audio')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg><span>Audio</span></button><button class="amItem" data-kind="doc" onclick="attachMenuPick('doc')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg><span>Doc</span></button><button class="amItem" id="attachMenuPoll" data-kind="poll" onclick="attachMenuPick('poll')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="12" y1="20" x2="12" y2="10"/><line x1="18" y1="20" x2="18" y2="4"/><line x1="6" y1="20" x2="6" y2="16"/></svg><span>Polling</span></button></div></div><input type="file" id="fileInput" accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.txt,.xls,.xlsx,.ppt,.pptx" style="display:none"><div id="inputWrap"><div id="mentionBox"></div><textarea id="inp" rows="1" placeholder="Tulis pesan ke Muse ini..." autocomplete="off"></textarea></div>
 <button id="sendBtn" class="sendbtn" aria-label="Kirim" title="Kirim (tahan untuk Broadcast)"><svg class="ic-send" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg><svg class="ic-bc" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2"/><path d="M4.93 19.07a10 10 0 0 1 0-14.14"/><path d="M7.76 16.24a6 6 0 0 1 0-8.49"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg></button></div>
 </div>
 <aside id="groupInfo" aria-label="Explorer">
@@ -1234,7 +1262,7 @@ function applyFilesPanel(){
   const panel=document.getElementById('groupInfo');
   const ov=document.getElementById('overlay');
   tg.style.display=isGroup?'inline-flex':'none';
-  document.getElementById('pollBtn').style.display=isGroup?'inline-flex':'none';
+  updateAttachMenu();
   const narrow=window.matchMedia('(max-width:700px)').matches;
   const open=isGroup&&filesOpen;
   panel.classList.toggle('open',open);
@@ -1253,7 +1281,7 @@ window.addEventListener('resize',()=>{
     if(narrow)filesOpen=false;else filesOpen=filesOpenStored();
     applyFilesPanel();}
 });
-document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeDrawer();closeFilesDrawer();closeUserMenu();closePwModal();closeGroupModal();closeFileModal();closePollModal();}});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeDrawer();closeFilesDrawer();closeUserMenu();closePwModal();closeGroupModal();closeFileModal();closePollModal();closeAttachMenu();}});
 function toggleUserMenu(e){
   e.stopPropagation();
   document.getElementById('userMenu').classList.toggle('open');
@@ -1265,6 +1293,10 @@ function closeUserMenu(){
 document.addEventListener('click',e=>{
   const m=document.getElementById('userMenu');
   if(m&&!e.target.closest('.usermenu'))m.classList.remove('open');
+});
+document.addEventListener('click',e=>{
+  const w=document.getElementById('attachWrap');
+  if(w&&!e.target.closest('#attachWrap'))closeAttachMenu();
 });
 function openPwModal(){
   closeUserMenu();
@@ -1543,6 +1575,18 @@ function mediaEl(meta){
     const v=document.createElement('video');v.className='mediaImg';v.controls=true;v.preload='metadata';v.src=url;wrap.appendChild(v);
   } else if(kind==='audio'){
     const a=document.createElement('audio');a.controls=true;a.preload='metadata';a.src=url;a.style.width='100%';wrap.appendChild(a);
+  } else if(kind==='doc'){
+    // Dokumen: kartu file (ikon + nama + ukuran), klik = unduh.
+    // Kartu sudah memuat nama+ukuran, jadi tanpa caption terpisah.
+    const a=document.createElement('a');a.className='docCard';a.href=url;
+    a.download=meta.filename||'file';a.target='_blank';a.rel='noopener';
+    const ic=document.createElement('span');ic.style.cssText='display:flex;flex:none';
+    ic.innerHTML='<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>';
+    a.appendChild(ic);
+    const nm=document.createElement('span');nm.className='nm';nm.textContent=meta.filename||'dokumen';a.appendChild(nm);
+    const sz=document.createElement('span');sz.className='sz';sz.textContent=fmtSize(meta.size||0);a.appendChild(sz);
+    wrap.appendChild(a);
+    return wrap;
   }
   const cap=document.createElement('div');cap.className='mediaMeta';
   cap.textContent=(meta.filename||'file')+' ('+fmtSize(meta.size||0)+')';
@@ -1833,13 +1877,35 @@ sendBtn.addEventListener('pointerleave',()=>clearTimeout(holdTimer));
 sendBtn.addEventListener('pointercancel',()=>clearTimeout(holdTimer));
 sendBtn.addEventListener('contextmenu',e=>e.preventDefault());
 sendBtn.addEventListener('click',()=>{if(held){held=false;return;}if(bcMode){sendBroadcast();}else{send();}});
-// ---------- Lampiran media (gambar/video/audio, maks 25 MB) ----------
-// File di-upload dulu ke panel (/api/upload), lalu pesan dikirim dengan
-// meta media; yang lewat MQTT hanya referensi (bukan biner).
+// ---------- Lampiran (menu: Image/Video/Audio/Doc/Polling, maks 25 MB) ----------
+// Tombol penjepit membuka menu dulu (bukan langsung file picker); yang
+// empat (image/video/audio/doc) membuka file picker dengan filter sesuai
+// jenis, Polling membuka modal polling (hanya di grup). File di-upload
+// dulu ke panel (/api/upload), lalu pesan dikirim dengan meta media; yang
+// lewat MQTT hanya referensi (bukan biner).
 const MEDIA_MAX_BYTES=25*1024*1024;
+const ATTACH_ACCEPT={image:'image/*',video:'video/*',audio:'audio/*',doc:'.pdf,.doc,.docx,.txt,.xls,.xlsx,.ppt,.pptx'};
 let pendingFile=null, pendingMedia=null;
 const fileInput=document.getElementById('fileInput');
 function fmtSize(n){if(n>=1048576)return (n/1048576).toFixed(1)+' MB';if(n>=1024)return (n/1024).toFixed(1)+' KB';return n+' B';}
+function toggleAttachMenu(e){
+  if(e)e.stopPropagation();
+  const m=document.getElementById('attachMenu');
+  if(m.classList.contains('open')){closeAttachMenu();return;}
+  updateAttachMenu();
+  m.classList.add('open');
+}
+function closeAttachMenu(){document.getElementById('attachMenu').classList.remove('open');}
+function updateAttachMenu(){
+  const isGroup=sel&&sel.indexOf('group:')===0;
+  document.getElementById('attachMenuPoll').style.display=isGroup?'flex':'none';
+}
+function attachMenuPick(kind){
+  closeAttachMenu();
+  if(kind==='poll'){openPollModal();return;}
+  fileInput.accept=ATTACH_ACCEPT[kind]||'';
+  fileInput.click();
+}
 function showAttachBar(name,size,err){
   const bar=document.getElementById('attachBar');
   document.getElementById('attachName').textContent=name||'';
@@ -1848,7 +1914,6 @@ function showAttachBar(name,size,err){
   bar.classList.add('show');
 }
 function hideAttachBar(){document.getElementById('attachBar').classList.remove('show');}
-function onAttachClick(){fileInput.click();}
 fileInput.addEventListener('change',()=>{
   const f=fileInput.files[0];
   if(!f)return;

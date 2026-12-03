@@ -814,5 +814,109 @@ Hal terbuka:
 - Tidak ada expiry hold (hold hanya dibuka manual).
 - Hold hanya untuk grup (bukan 1:1) — by design.
 
-Status repo: working tree berisi hold + @mention ini (4 file di atas),
-BELUM ter-commit — push dilakukan parent (README tidak disentuh).
+Status repo: working tree berisi hold + @mention ini (4 file di atas)
++ menu lampiran (di bawah), BELUM ter-commit — push dilakukan parent
+(README tidak disentuh).
+
+## Menu lampiran (Image/Video/Audio/Doc/Polling) + dukungan dokumen (3 Des 2026 ~07:38–00:47 WIB)
+
+Permintaan Wahyu 3 Des 07:38: tombol Polling jangan berdiri sendiri —
+pindah ke dalam menu lampiran. Tombol lampiran jangan langsung membuka
+file picker — buka dulu menu pilihan (Image, Video, Doc, Polling);
+ketiganya membuka file picker (explorer/gallery) dengan filter yang
+sesuai; Polling membuka popup polling. Tambahan Wahyu sesudahnya: Audio
+JUGA masuk menu (jadi 5 opsi: Image, Video, Audio, Doc, Polling).
+
+Perubahan (repo `modules/mqtt/`, 2 file, +79/-14 terhadap `4bd0eab`):
+- Panel `panel/panel-mqtt.py`:
+  - Tombol "Polling" terpisah dihapus (HTML + CSS `#pollBtn` + baris
+    `pollBtn` di `applyFilesPanel` + fungsi `onAttachClick` lama).
+  - Tombol penjepit kini membuka menu/popover `#attachMenu`
+    (`toggleAttachMenu` / `closeAttachMenu` / `updateAttachMenu` /
+    `attachMenuPick`): 5 opsi berikon SVG (Image, Video, Audio, Doc,
+    Polling). Polling hanya tampil di grup (`updateAttachMenu`, dipanggil
+    dari `applyFilesPanel`); disembunyikan di 1:1. Menu tertutup saat opsi
+    dipilih, klik di luar menu (listener `document` + `closest`
+    `#attachWrap`), atau Escape (masuk ke handler keydown global).
+  - `ATTACH_ACCEPT`: image → `image/*`, video → `video/*`,
+    audio → `audio/*`, doc → `.pdf,.doc,.docx,.txt,.xls,.xlsx,.ppt,.pptx`
+    (satu `input[type=file]` tersembunyi, `accept` diatur dinamis per
+    pilihan; default HTML = gabungan keempatnya). Sesudah file dipilih,
+    bar lampiran (nama+ukuran+error+X) dan alur kirim tidak berubah.
+  - Dokumen (`media_kind` baru `"doc"`): `MEDIA_EXTS["doc"]` (pdf/doc/
+    docx/txt/xls/xlsx/ppt/pptx), entri MIME di `MEDIA_MIME` (pdf, msword,
+    openxml word/excel/powerpoint, text/plain), fallback MIME di
+    `media_kind_for` (pdf/msword/ms-*/openxml/text-plain); `save_media_bytes`
+    dan `valid_media_meta` menerima doc tanpa perubahan lain; batas 25 MB
+    tetap (pesan error kini menyebut dokumen). `GET /media/<id>/<file>`
+    menyajikan doc dengan Content-Type benar + Range (tidak diubah —
+    sudah generik via `mime_for`).
+  - Render thread (`mediaEl`): doc tampil sebagai kartu file (`.docCard`:
+    ikon dokumen SVG + nama + ukuran, link `download` + `target=_blank`)
+    — bukan preview inline; tanpa caption ganda (nama+ukuran sudah di
+    kartu). Image/video/audio tidak berubah.
+  - Modal polling tidak berubah (pertanyaan + opsi, min 2 maks 10).
+- Hook `hook-jawab-inbox.md` (+ definisi live via `hooks.update`,
+  `poll_interval_secs` tetap 5, enabled, script + delivery sama):
+  langkah 3 dan 5 kini menyebut "gambar/video/audio/dokumen" (dokumen
+  dibuka/dibaca isinya dari `local_path`); md lokal
+  `~/wguard-mqtt/hook-jawab-inbox.md` disinkronkan (substitusi muse-a).
+- Client (`muse-mqtt-client.py`) TIDAK diubah: `download_media` generik
+  per ekstensi — doc/audio sampai ke `inbox/<msg_id>.<ext>` apa adanya.
+
+### Bukti tes (3 Des 2026, WIB)
+- Statis: `check-panel.py` SEMUA LOLOS (py_compile, node --check, HTML
+  0 error/0 tak tertutup, id kunci 1x — termasuk `attachWrap`,
+  `attachMenu`, `attachMenuPoll` — string menu + `ATTACH_ACCEPT` +
+  `docCard`, TIDAK ADA `id="pollBtn"` / `onAttachClick`, MIME .pdf/.docx).
+- JS state machine `test-attach-menu.js` (kode asli PAGE, stub DOM +
+  `closest()` + perekam listener document): **46/46 assert, 0 gagal** —
+  struktur menu (5 opsi, tanpa pollBtn/onAttachClick), buka/tutup,
+  `accept` benar per opsi (image/video/audio/doc), klik luar menutup /
+  klik dalam tidak, Escape menutup, opsi Polling tampil di grup +
+  sembunyi di 1:1, Polling dari menu membuka modal (grup) / tidak (1:1),
+  bar lampiran tetap jalan sesudah pilih Doc/Audio, kartu doc (link +
+  `download` + nama + ukuran, tanpa caption ganda), regresi gambar.
+- Regresi JS: `test-media-poll.js` **46/46** (2 assert pollBtn diperbarui
+  ke `attachMenuPoll`), `test-hold-mention.js` **61/61**,
+  `test-hold-mention.py` **47/47**.
+- HTTP panel lokal `test-attach-menu-http.py` (127.0.0.1:18099, DB/auth
+  tes): **42/42 assert, 0 gagal** — upload PDF/DOCX/TXT → 200 +
+  `media_kind` doc + MIME benar; WAV → audio/audio/wav; PNG → image;
+  EXE → 400 "tidak didukung"; doc 26 MB → 413 (via curl — server
+  menutup koneksi sebelum baca body, `http.client` kena BrokenPipe);
+  GET media PDF → 200 + Content-Type application/pdf + isi sama persis;
+  Range → 206 + Content-Range; tanpa auth → 401 (GET media + upload);
+  PAGE berisi menu 5 opsi, tanpa `id="pollBtn"`; pesan grup meta doc
+  tersimpan; buat polling via API 200.
+- E2E live `test-attach-menu-e2e.py` (grup tes `grp-d3535a76`, hanya
+  muse-a; panel via curl + SOCKS5 wgtcp): **28/28 assert, 0 gagal** —
+  login 302; upload PDF → doc, WAV 440 Hz 2 detik → audio; pesan doc +
+  audio sampai ke inbox muse-a dengan **md5 sama persis**
+  (PDF `ca59bc33faf8efb0c45ddfae7a21a65b`, WAV `e9d540c9f319214c9b9f338909bc44ab`);
+  polling via API 200 + tampil di GET polls; worker menjawab ketiganya
+  (`.done`): balasan menyebut isi dokumen ("789") dan nada 440 Hz,
+  vote tercatat (total 1).
+- Deploy: backup `/root/wguard-mqtt-backup-20261203-attach-menu/`;
+  panel live md5 `16bcca56e10ecf0a3e29272fe516b1d5` = file repo,
+  `wguard-mqtt-panel` active, `/login` 200; client Muse A tidak diubah
+  (pid 40408, tetap terhubung — log mencatat status hold `grp-2c6bbe7c`
+  dibuka sesudah restart panel). Hook `dry_run` silent ("tidak ada pesan
+  panel baru").
+- Bersih-bersih: grup tes dihapus (grup/pesan/polls/folder, media
+  `29b9a3290b9e` + `88bfda2dbdaf` dihapus, file inbox tes dihapus).
+  Grup live `grp-2c6bbe7c` TIDAK tersentuh: tetap 62 pesan grup, held=0,
+  0 polls. (2 pesan 1:1 muse-c di 00:41–00:42 WIB — "Halo muse" — adalah
+  chat Wahyu, bukan dari tes.)
+
+Yang BELUM terverifikasi (butuh browser/HP sungguhan):
+- Rasa menu lampiran (popover di atas tombol, ikon tiap opsi) dan kartu
+  dokumen persis di layar Wahyu — yang teruji adalah struktur HTML,
+  sintaks JS, state machine (46 assert), HTTP (42 assert), dan E2E
+  API + MQTT (28 assert).
+
+Hal terbuka:
+- Audio kini ADA di menu (5 opsi) — sesuai tambahan Wahyu; endpoint
+  upload tidak berubah untuk audio (sudah didukung sejak V1 media).
+- Tidak ada perubahan perilaku lain: modal polling, hold, @mention,
+  batas 25 MB, dan alur kirim media tidak berubah.
