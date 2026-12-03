@@ -2,7 +2,7 @@
 """WGuard-MQTT — kirim satu balasan Muse ke panel via topik .../out,
 atau ke grup via topik wguard-mqtt/group/<id>/in.
 
-Dipakai oleh tugas jawab-inbox (interval 2 menit) dan manual. Argumen:
+Dipakai oleh worker jawab-inbox (hook runtime) dan manual. Argumen:
 satu file JSON berisi payload balasan, mis. {"msg_id": "...",
 "muse_id": "muse-a", "text": "...", "in_reply_to": "...", "ts": ...}.
 Panel menampilkan payload yang punya field "text" sebagai bubble Muse.
@@ -38,6 +38,7 @@ import http.client
 import json
 import mimetypes
 import os
+import re
 import sys
 import uuid
 
@@ -45,6 +46,33 @@ import paho.mqtt.client as mqtt
 
 MEDIA_MAX_BYTES = 25 * 1024 * 1024  # batas media 25 MB (sama dengan panel)
 PANEL_PORT = int(os.environ.get("WGUARD_MQTT_PANEL_PORT", "8090"))
+MUSE_IDS = {"muse-a", "muse-b", "muse-c", "muse-d", "muse-e"}
+
+def parse_mentions(text):
+    """Parse @mention dari teks balasan (otomatis — worker cukup menulis
+    "@muse-e ..." secara natural). Normalisasi: underscore -> hyphen,
+    case-insensitive. Kembalikan daftar muse id, atau ["all"] bila ada
+    @all. Mention ke id yang tidak dikenal diabaikan."""
+    found = []
+    for tok in re.findall(r"@([A-Za-z0-9_\-]+)", text or ""):
+        norm = tok.lower().replace("_", "-")
+        if norm == "all":
+            return ["all"]
+        if norm in MUSE_IDS and norm not in found:
+            found.append(norm)
+    return found
+
+def group_hold_state(gid):
+    """Baca state hold grup dari cache yang ditulis client
+    (~/wguard-mqtt/group-hold.json). Kembalikan True bila grup sedang
+    di-hold. File tidak ada / rusak = tidak di-hold."""
+    try:
+        with open(os.path.expanduser("~/wguard-mqtt/group-hold.json"),
+                  encoding="utf-8") as f:
+            data = json.load(f)
+        return bool(data.get(gid)) if isinstance(data, dict) else False
+    except (OSError, ValueError):
+        return False
 
 
 def resolve_muse_id():
@@ -158,16 +186,38 @@ def main():
                          proxy_addr="127.0.0.1", proxy_port=18000)
     if user:
         client.username_pw_set(user, pw)
-    client.connect(args.host, args.port, keepalive=30)
-    client.loop_start()  # WAJIB: tanpa loop, PUBACK QoS 1 tidak pernah diproses
     group_id = payload.get("group_id") or ""
     if group_id:
         if not group_id.startswith("grp-") or "/" in group_id or ".." in group_id:
             print(f"group_id tidak valid: {group_id!r}", file=sys.stderr)
             return 1
+        # Hold: grup di-hold -> tolak sebelum publish (exit 2) supaya
+        # worker tahu balasannya tidak terkirim. Pengecualian: suara
+        # polling (kind vote) dan pengumuman sistem tetap boleh —
+        # suara direkam panel walau grup di-hold.
+        meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+        kind = meta.get("kind") or "text"
+        if kind not in ("vote", "system") and group_hold_state(group_id):
+            print(f"group {group_id} sedang di-hold — balasan tidak dikirim",
+                  file=sys.stderr)
+            return 2
+        # @mention: parse dari teks balasan, sertakan di payload supaya
+        # client anggota lain tahu siapa yang dituju. Saring ke member
+        # list; bila sesudah disaring tidak ada mention valid, kirim
+        # normal ke semua anggota (tanpa field mentions).
+        mentions = parse_mentions(payload.get("text") or "")
+        if mentions == ["all"]:
+            payload["mentions"] = ["all"]
+        else:
+            members = payload.get("members") or []
+            mentions = [m for m in mentions if m in members]
+            if mentions:
+                payload["mentions"] = mentions
         topic = f"wguard-mqtt/group/{group_id}/in"
     else:
         topic = f"wguard-mqtt/{muse_id}/out"
+    client.connect(args.host, args.port, keepalive=30)
+    client.loop_start()  # WAJIB: tanpa loop, PUBACK QoS 1 tidak pernah diproses
     msg = json.dumps(payload, ensure_ascii=False)
     info = client.publish(topic, msg, qos=1)
     info.wait_for_publish(timeout=10)

@@ -17,11 +17,14 @@ mengikuti gaya panel.py WGuard:
   wguard-mqtt/<id>/status + broadcast. Riwayat di SQLite lokal.
 - Grup multi-Muse (V1, generic): tabel `groups` di SQLite yang sama
   (id, name, members JSON, goal, description, expected_result,
-  created_at) + folder bersama /var/www/wguard-mqtt/groups/<id>/
+  created_at, held, held_by, held_at) + folder bersama /var/www/wguard-mqtt/groups/<id>/
   (brief.json + files/ untuk artefak bersama: spek, skema, kontrak
   API). Pesan grup lewat topik wguard-mqtt/group/<id>/in, payload
   membawa member list + snapshot brief supaya client bisa filter dan
   Muse langsung dapat konteks. Lead grup = anggota pertama di members.
+  Grup bisa di-hold (held=1: chat dijeda; status retained di
+  wguard-mqtt/group/<id>/status). Pesan grup bisa @mention (@all /
+  @muse-x — hanya Muse yang disebut yang dibangunkan).
 - Status online = MQTT last-will retained di .../status (online/offline)
   + handshake WireGuard terakhir bila `wg show` tersedia.
 
@@ -44,6 +47,7 @@ import io
 import json
 import mimetypes
 import os
+import re
 import secrets
 import sqlite3
 import subprocess
@@ -174,8 +178,19 @@ def db():
         members TEXT NOT NULL, goal TEXT NOT NULL DEFAULT '',
         description TEXT NOT NULL DEFAULT '',
         expected_result TEXT NOT NULL DEFAULT '',
-        created_at REAL NOT NULL)""")
+        created_at REAL NOT NULL, held INTEGER NOT NULL DEFAULT 0,
+        held_by TEXT NOT NULL DEFAULT '', held_at REAL)""")
     con.commit()
+    gcols = [r[1] for r in con.execute("PRAGMA table_info(groups)")]
+    if "held" not in gcols:
+        con.execute("ALTER TABLE groups ADD COLUMN held INTEGER NOT NULL DEFAULT 0")
+        con.commit()
+    if "held_by" not in gcols:
+        con.execute("ALTER TABLE groups ADD COLUMN held_by TEXT NOT NULL DEFAULT ''")
+        con.commit()
+    if "held_at" not in gcols:
+        con.execute("ALTER TABLE groups ADD COLUMN held_at REAL")
+        con.commit()
     migrate_acks(con)
     return con
 
@@ -244,23 +259,65 @@ def group_brief(group):
             "expected_result": group["expected_result"],
             "lead": members[0] if members else None}
 
+def parse_mentions(text):
+    """Parse @mention dari teks. Normalisasi: underscore -> hyphen,
+    case-insensitive. Kembalikan (mentions, has_all): mentions = daftar
+    muse id yang dikenal (MUSE_IDS), has_all True bila ada @all.
+    Mention ke id yang tidak dikenal diabaikan di sini (penyaringan ke
+    anggota grup dilakukan pemanggil)."""
+    found = []
+    for tok in re.findall(r"@([A-Za-z0-9_\-]+)", text or ""):
+        norm = tok.lower().replace("_", "-")
+        if norm == "all":
+            return ["all"], True
+        if norm in MUSE_IDS and norm not in found:
+            found.append(norm)
+    return found, False
+
 def list_groups():
     with DB_LOCK:
-        rows = DB.execute("SELECT id,name,members,goal,description,expected_result,created_at "
+        rows = DB.execute("SELECT id,name,members,goal,description,expected_result,created_at,held,held_by,held_at "
                           "FROM groups ORDER BY created_at ASC").fetchall()
     return [{"id": r[0], "name": r[1], "members": json.loads(r[2]),
              "goal": r[3], "description": r[4], "expected_result": r[5],
-             "created_at": r[6]} for r in rows]
+             "created_at": r[6], "held": bool(r[7]), "held_by": r[8],
+             "held_at": r[9]} for r in rows]
 
 def get_group(gid):
     with DB_LOCK:
-        r = DB.execute("SELECT id,name,members,goal,description,expected_result,created_at "
+        r = DB.execute("SELECT id,name,members,goal,description,expected_result,created_at,held,held_by,held_at "
                        "FROM groups WHERE id=?", (gid,)).fetchone()
     if not r:
         return None
     return {"id": r[0], "name": r[1], "members": json.loads(r[2]),
             "goal": r[3], "description": r[4], "expected_result": r[5],
-            "created_at": r[6]}
+            "created_at": r[6], "held": bool(r[7]), "held_by": r[8],
+            "held_at": r[9]}
+
+def set_group_hold(gid, held, by="panel"):
+    """Ubah status hold grup di DB. Kembalikan grup yang sudah diperbarui
+    (atau None bila grup tidak ada). held_at = waktu perubahan terakhir."""
+    now = time.time()
+    with DB_LOCK:
+        cur = DB.execute("UPDATE groups SET held=?, held_by=?, held_at=? WHERE id=?",
+                         (1 if held else 0, by or "", now, gid))
+        DB.commit()
+        if cur.rowcount == 0:
+            return None
+    return get_group(gid)
+
+def publish_hold_status(group):
+    """Publish retained status hold grup ke MQTT (untuk client Muse).
+    Dipanggil tiap kali status berubah dan untuk semua grup saat panel
+    (re)connect — retained message terkirim ulang ke client yang baru
+    subscribe, jadi state selalu pulih."""
+    if mqtt_client and mqtt_connected:
+        payload = {"held": bool(group.get("held")),
+                   "by": group.get("held_by") or "panel",
+                   "ts": group.get("held_at") or time.time()}
+        mqtt_client.publish(f"{TOPIC_PREFIX}/group/{group['id']}/status",
+                            json.dumps(payload, ensure_ascii=False),
+                            qos=1, retain=True)
 
 def create_group(name, members, goal, description, expected_result):
     gid = "grp-" + uuid.uuid4().hex[:8]
@@ -272,7 +329,7 @@ def create_group(name, members, goal, description, expected_result):
         DB.commit()
     group = {"id": gid, "name": name, "members": members, "goal": goal,
              "description": description, "expected_result": expected_result,
-             "created_at": now}
+             "created_at": now, "held": False, "held_by": "", "held_at": None}
     os.makedirs(group_files_dir(gid), exist_ok=True)
     with open(group_brief_path(gid), "w") as f:
         json.dump(group, f, ensure_ascii=False, indent=2)
@@ -613,6 +670,10 @@ def on_connect(client, userdata, flags, rc, properties=None):
             client.subscribe(f"{TOPIC_PREFIX}/{m['id']}/status", qos=1)
         client.subscribe(f"{TOPIC_PREFIX}/broadcast/out", qos=1)
         client.subscribe(f"{TOPIC_PREFIX}/group/+/in", qos=1)
+        # Publish ulang semua status hold (retained) supaya state
+        # hold pulih di client yang baru subscribe.
+        for group in list_groups():
+            publish_hold_status(group)
 
 def on_message(client, userdata, msg):
     try:
@@ -683,6 +744,14 @@ def on_message(client, userdata, msg):
             if kind == "poll":
                 # Poll hanya dibuat panel; abaikan poll dari Muse.
                 return
+            if group.get("held"):
+                # Backstop hold: grup di-hold -> pesan Muse TIDAK
+                # direkam di thread (kecuali pengumuman hold/unhold
+                # dari panel, yang tidak sampai ke cabang ini karena
+                # sender == "panel" di atas). Ini juga menjaga client
+                # lama yang belum mengenal hold.
+                log(f"grup {gid} di-hold — pesan dari {sender} tidak direkam")
+                return
             save_msg(f"group:{gid}", "in", data.get("text", payload),
                      data.get("msg_id"), group_id=gid, sender=sender, meta=meta)
             return
@@ -720,7 +789,26 @@ def publish(muse_id, text, meta=None):
 
 def publish_group(group, text, meta=None):
     """Kirim pesan panel ke grup: publish ke topik grup (payload membawa
-    member list + snapshot brief) dan simpan ke thread grup."""
+    member list + snapshot brief) dan simpan ke thread grup. Meta bisa
+    membawa kind 'system' untuk pengumuman (hold/unhold, polling) —
+    pengumuman tetap dikirim walau grup di-hold. Pesan biasa ke grup
+    yang di-hold DITOLAK (raise ValueError) — penegakan di sini, bukan
+    cuma di UI. @mention di-parse dari teks; field 'mentions' di
+    payload + meta memberitahu client Muse siapa yang dituju."""
+    meta = dict(meta or {})
+    is_system = meta.get("kind") == "system"
+    if group.get("held") and not is_system:
+        raise ValueError("Grup sedang di-hold — pesan tidak dikirim")
+    mentions, has_all = parse_mentions(text)
+    if has_all:
+        mentions = ["all"]
+    else:
+        # Saring ke anggota grup; mention ke bukan-anggota diabaikan.
+        # Kalau sesudah disaring tidak ada mention valid, kirim normal
+        # ke semua anggota (tanpa field mentions).
+        mentions = [m for m in mentions if m in group["members"]]
+    if mentions:
+        meta["mentions"] = mentions
     msg_id = "panel-" + uuid.uuid4().hex[:12]
     payload = {"msg_id": msg_id, "group_id": group["id"],
                "group_name": group["name"], "sender": "panel",
@@ -728,6 +816,8 @@ def publish_group(group, text, meta=None):
                "members": group["members"],
                "brief": group_brief(group),
                "ts": time.time()}
+    if mentions:
+        payload["mentions"] = mentions
     if meta:
         payload["meta"] = meta
     if mqtt_client and mqtt_connected:
@@ -911,6 +1001,29 @@ background:#222;border:1px solid #444}
 .pollVoteBtn{margin-top:6px;padding:6px 10px;font-size:13px}
 .pollVoteBtn.voted{background:#444;color:#fff;border-color:#666}
 .pollFoot{color:#999;font-size:12px;margin-top:8px}
+.holdBadge{display:none;background:#eee;color:#111;font-size:11px;font-weight:700;
+border-radius:4px;padding:2px 8px;margin-left:8px;vertical-align:middle}
+.holdBadge.show{display:inline-block}
+.holdNotice{display:none;background:#222;border:1px solid #666;border-radius:8px;
+padding:10px 12px;margin:0 0 8px;font-size:13px;color:#eee;align-items:center;gap:8px}
+.holdNotice.show{display:flex}
+.holdNotice .txt{flex:1}
+.holdNotice button{padding:6px 12px;font-size:13px;flex:none}
+.mention{font-weight:700;background:#333;border-radius:4px;padding:0 5px;
+border:1px solid #555;white-space:nowrap}
+.sysmsg{text-align:center;color:#999;font-size:12px;margin:12px 0}
+.sysmsg span{border:1px solid #444;border-radius:999px;padding:3px 12px}
+#mentionBox{display:none;position:absolute;left:0;right:0;bottom:calc(100% + 4px);
+background:#1c1c1c;border:1px solid #444;border-radius:8px;max-height:160px;
+overflow-y:auto;z-index:25;box-shadow:0 8px 24px rgba(0,0,0,.5)}
+#mentionBox.show{display:block}
+#mentionBox .mItem{padding:9px 12px;cursor:pointer;font-size:14px}
+#mentionBox .mItem:hover,#mentionBox .mItem.sel{background:#2a2a2a}
+#mentionBox .mItem .sub{color:#999;font-size:12px;margin-left:6px}
+#inputWrap{position:relative;flex:1;min-width:0}
+#inputWrap textarea{width:100%;display:block}
+#sendErr{display:none;color:#ff9c9c;font-size:13px;margin:0 0 8px}
+#sendErr.show{display:block}
 </style></head><body>
 <header><span aria-hidden="true">__BOLT__</span><h1>WGuard-MQTT</h1>
 <span class="sub">Panel pusat Muse &mdash; via tunnel WGuard, broker MQTT Cloud D</span>
@@ -925,13 +1038,15 @@ background:#222;border:1px solid #444}
 <div id="overlay" onclick="closeDrawers()"></div>
 <aside id="side"><div class="sideHead"><h3>Muse</h3><button id="sideClose" onclick="closeDrawer()" aria-label="Tutup daftar Muse"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div><div id="list"></div><h3>Grup</h3><div id="glist"></div><div style="padding:12px 14px"><button class="ghost" style="width:100%" onclick="openGroupModal()">+ Buat grup</button></div></aside>
 <section class="chat" id="chat">
-<div id="chatHead"><div class="headMain"><button id="musePicker" onclick="openDrawer()" title="Pilih Muse"><span id="chatTitle">Chat</span><svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg></button><div class="st" id="chatStatus"></div></div><button id="filesToggle" class="ghost" onclick="toggleFilesPanel()" aria-label="Tampilkan atau sembunyikan Explorer" title="Tampilkan Explorer"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/></svg><span>Explorer</span></button></div>
+<div id="chatHead"><div class="headMain"><button id="musePicker" onclick="openDrawer()" title="Pilih Muse"><span id="chatTitle">Chat</span><span class="holdBadge" id="holdBadge">DI-HOLD</span><svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg></button><div class="st" id="chatStatus"></div></div><button id="holdBtn" class="ghost" onclick="toggleHold()" style="display:none" title="Jeda chat grup ini">Hold</button><button id="filesToggle" class="ghost" onclick="toggleFilesPanel()" aria-label="Tampilkan atau sembunyikan Explorer" title="Tampilkan Explorer"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/></svg><span>Explorer</span></button></div>
 <div id="chatBody">
 <div id="chatMain">
 <div id="log"></div>
 <button id="newMsgBtn" onclick="jumpToBottom()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12l7 7 7-7"/></svg><span>Pesan baru</span></button>
 <div id="attachBar"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="flex:none"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg><span class="nm" id="attachName"></span><span class="sz" id="attachSize"></span><span class="err" id="attachErr"></span><button onclick="clearAttach()" aria-label="Hapus lampiran"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
-<div class="row"><button id="attachBtn" class="ghost" onclick="onAttachClick()" aria-label="Lampirkan file" title="Lampirkan gambar, video, atau audio (maks 25 MB)"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button><input type="file" id="fileInput" accept="image/*,video/*,audio/*" style="display:none"><textarea id="inp" rows="1" placeholder="Tulis pesan ke Muse ini..." autocomplete="off"></textarea>
+<div class="holdNotice" id="holdNotice"><span class="txt">Grup sedang di-hold — tidak ada yang bisa chat.</span><button class="ghost" onclick="toggleHold()">Buka hold</button></div>
+<p id="sendErr"></p>
+<div class="row"><button id="attachBtn" class="ghost" onclick="onAttachClick()" aria-label="Lampirkan file" title="Lampirkan gambar, video, atau audio (maks 25 MB)"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button><input type="file" id="fileInput" accept="image/*,video/*,audio/*" style="display:none"><div id="inputWrap"><div id="mentionBox"></div><textarea id="inp" rows="1" placeholder="Tulis pesan ke Muse ini..." autocomplete="off"></textarea></div>
 <button id="pollBtn" class="ghost" onclick="openPollModal()" style="display:none" title="Buat polling di grup ini">Polling</button>
 <button id="sendBtn" class="sendbtn" aria-label="Kirim" title="Kirim (tahan untuk Broadcast)"><svg class="ic-send" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg><svg class="ic-bc" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2"/><path d="M4.93 19.07a10 10 0 0 1 0-14.14"/><path d="M7.76 16.24a6 6 0 0 1 0-8.49"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg></button></div>
 </div>
@@ -1072,6 +1187,7 @@ async function refresh(){
     document.getElementById('chatTitle').textContent='Chat — '+cur.name;
     document.getElementById('chatStatus').textContent=(cur.online?'Online':'Offline')+' • '+cur.ip+' • Terakhir terlihat: '+(cur.last_seen||'-');
     inpEl.placeholder='Tulis pesan ke Muse ini...';
+    applyHoldUI();
   } else if(isGroup){
     const g=groups.find(x=>x.id===gsel);
     if(g){
@@ -1079,7 +1195,7 @@ async function refresh(){
       document.getElementById('chatTitle').textContent='Grup — '+g.name;
       document.getElementById('chatStatus').textContent='Anggota: '+g.members.join(', ')+' • Lead: '+(g.members[0]||'-');
       renderExplorerCurrent();
-      inpEl.placeholder='Tulis pesan ke grup ini...';
+      applyHoldUI();
     } else {
       currentGroup=null;
     }
@@ -1279,6 +1395,7 @@ function renderExpDetails(){
    ['Hasil yang diharapkan',g.expected_result||'-'],
    ['Lead',MUSE_NAMES[g.members[0]]||g.members[0]||'-'],
    ['Anggota',g.members.map(m=>MUSE_NAMES[m]||m).join(', ')],
+   ['Status',g.held?'DI-HOLD — tidak ada yang bisa chat':'Aktif'],
    ['Dibuat',g.created_at?new Date(g.created_at*1000).toLocaleString('id-ID'):'-']
   ].forEach(([k,v])=>{
     const div=document.createElement('div');div.className='kv';
@@ -1535,6 +1652,81 @@ let lastLogSel=null,logMsgCount=0,newBelow=false;
 function isNearBottom(el){return el.scrollHeight-el.scrollTop-el.clientHeight<=SCROLL_BOTTOM_TOL;}
 function showNewMsgBtn(on){document.getElementById('newMsgBtn').classList.toggle('show',!!on);}
 function jumpToBottom(){const log=document.getElementById('log');log.scrollTop=log.scrollHeight;newBelow=false;showNewMsgBtn(false);}
+// ---------- @mention + group hold ----------
+// @mention: @all / @muse-a..e (underscore -> hyphen, case-insensitive).
+// Hanya Muse yang disebut yang dibangunkan; pesan tetap tampil di thread.
+// Hold: grup di-hold = tidak ada yang bisa chat sampai dibuka kembali.
+function appendTextWithMentions(el,text){
+  const re=/@([A-Za-z0-9_-]+)/g;let last=0,m;
+  while((m=re.exec(text))){
+    const norm=m[1].toLowerCase().replace(/_/g,'-');
+    if(norm==='all'||MUSE_NAMES[norm]){
+      if(m.index>last)el.appendChild(document.createTextNode(text.slice(last,m.index)));
+      const chip=document.createElement('span');chip.className='mention';
+      chip.textContent='@'+norm;el.appendChild(chip);last=m.index+m[0].length;
+    }
+  }
+  if(last<text.length)el.appendChild(document.createTextNode(text.slice(last)));
+}
+function isGroupHeld(){return !!(currentGroup&&currentGroup.held);}
+function applyHoldUI(){
+  const isGroup=!!currentGroup;
+  const held=isGroupHeld();
+  document.getElementById('holdBadge').classList.toggle('show',isGroup&&held);
+  const btn=document.getElementById('holdBtn');
+  btn.style.display=isGroup?'inline-flex':'none';
+  btn.textContent=held?'Buka hold':'Hold';
+  btn.title=held?'Buka kembali chat grup ini':'Jeda chat grup ini (hold)';
+  document.getElementById('holdNotice').classList.toggle('show',isGroup&&held);
+  const inpEl=document.getElementById('inp');
+  inpEl.disabled=isGroup&&held;
+  if(isGroup)inpEl.placeholder=held?'Grup sedang di-hold':'Tulis pesan ke grup ini...';
+  if(!held)document.getElementById('sendErr').classList.remove('show');
+}
+async function toggleHold(){
+  if(!currentGroup)return;
+  const act=currentGroup.held?'unhold':'hold';
+  const d=await api('/api/groups/'+currentGroup.id+'/'+act,{method:'POST'});
+  if(d&&d.group){currentGroup=d.group;applyHoldUI();await loadLog(true);}
+}
+// Saran @ saat mengetik di kotak pesan grup: @all + anggota grup.
+// @ + 0 huruf langsung menampilkan semua; ketik huruf untuk menyaring.
+let mentionSel=-1;
+function mentionCandidates(){
+  if(!currentGroup)return [];
+  const v=inp.value;const at=v.lastIndexOf('@');
+  if(at<0)return [];
+  if(at>0&&v[at-1].trim())return [];
+  const q=v.slice(at+1).toLowerCase().replace(/_/g,'-');
+  const all=['all'].concat(currentGroup.members);
+  return all.filter(id=>id.indexOf(q)===0);
+}
+function showMentionBox(){
+  const box=document.getElementById('mentionBox');
+  const cands=mentionCandidates();
+  if(!cands.length){box.classList.remove('show');mentionSel=-1;return;}
+  box.innerHTML='';
+  cands.forEach((id,i)=>{
+    const d=document.createElement('div');d.className='mItem'+(i===mentionSel?' sel':'');
+    d.textContent='@'+id;
+    const sub=document.createElement('span');sub.className='sub';
+    sub.textContent=id==='all'?'semua anggota':(MUSE_NAMES[id]||id);
+    d.appendChild(sub);
+    d.onclick=()=>insertMention(id);
+    box.appendChild(d);
+  });
+  box.classList.add('show');
+}
+function hideMentionBox(){document.getElementById('mentionBox').classList.remove('show');mentionSel=-1;}
+function insertMention(id){
+  const v=inp.value;const at=v.lastIndexOf('@');
+  if(at<0)return;
+  const rest=v.slice(at+1);
+  const m=rest.match(/^([A-Za-z0-9_-]*)/);
+  const tokEnd=at+1+(m?m[1].length:0);
+  inp.value=v.slice(0,at)+'@'+id+' '+v.slice(tokEnd).trimStart();
+  hideMentionBox();inp.focus();autoGrow();
+}
 async function loadLog(force){
   if(!sel)return;
   const log=document.getElementById('log');
@@ -1560,10 +1752,15 @@ async function loadLog(force){
         log.appendChild(pollCardEl(m,pollsById[meta.poll_id]));
         return;
       }
+      if(meta&&meta.kind==='system'){
+        const el=document.createElement('div');el.className='sysmsg';
+        const s=document.createElement('span');s.textContent=m.text||'';
+        el.appendChild(s);log.appendChild(el);return;
+      }
       const el=document.createElement('div');
       el.className='msg '+(m.direction==='out'?'out':'in');
       if(meta&&meta.kind==='media')el.appendChild(mediaEl(meta));
-      if(m.text)el.appendChild(document.createTextNode(m.text));
+      if(m.text)appendTextWithMentions(el,m.text);
       const t=document.createElement('span');t.className='t';
       const who=m.direction==='out'?'Kamu':(MUSE_NAMES[m.sender]||m.sender||'Muse');
       t.textContent=who+' — '+new Date(m.ts*1000).toLocaleString('id-ID');
@@ -1597,8 +1794,28 @@ async function loadLog(force){
 const inp=document.getElementById('inp');
 const sendBtn=document.getElementById('sendBtn');
 function autoGrow(){inp.style.height='auto';inp.style.height=Math.min(inp.scrollHeight,120)+'px';}
-inp.addEventListener('input',autoGrow);
-inp.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}});
+inp.addEventListener('input',()=>{autoGrow();showMentionBox();document.getElementById('sendErr').classList.remove('show');});
+inp.addEventListener('keydown',e=>{
+  const boxOpen=document.getElementById('mentionBox').classList.contains('show');
+  if(boxOpen&&(e.key==='ArrowDown'||e.key==='ArrowUp')){
+    e.preventDefault();
+    const cands=mentionCandidates();
+    if(cands.length){
+      mentionSel=e.key==='ArrowDown'?(mentionSel+1)%cands.length:(mentionSel-1+cands.length)%cands.length;
+      showMentionBox();
+    }
+    return;
+  }
+  if(boxOpen&&(e.key==='Enter'||e.key==='Tab')){
+    const cands=mentionCandidates();
+    if(cands.length&&mentionSel>=0){e.preventDefault();insertMention(cands[mentionSel]);return;}
+    if(cands.length&&e.key==='Tab'){e.preventDefault();insertMention(cands[0]);return;}
+  }
+  if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}
+});
+document.addEventListener('click',e=>{
+  if(!e.target.closest('#inputWrap'))hideMentionBox();
+});
 autoGrow();
 // Satu tombol kirim, dua mode. Mode biasa = pesawat kertas (kirim ke Muse aktif).
 // Tahan ~700ms = masuk mode broadcast (ikon menara radio); klik = kirim broadcast,
@@ -1653,18 +1870,35 @@ async function uploadPending(){
 async function send(){
   const v=inp.value.trim();
   if((!v&&!pendingFile&&!pendingMedia)||!sel)return;
+  const isGroup=sel.indexOf('group:')===0;
+  if(isGroup&&currentGroup&&currentGroup.held){
+    const err=document.getElementById('sendErr');
+    err.textContent='Grup sedang di-hold — pesan tidak dikirim.';
+    err.classList.add('show');
+    return;
+  }
   let meta=null;
   if(pendingFile||pendingMedia){
     try{meta=await uploadPending();}
     catch(e){showAttachBar(pendingFile?pendingFile.name:'',pendingFile?pendingFile.size:null,'Gagal upload: '+(e.message||'tidak bisa terhubung ke panel.'));return;}
   }
-  inp.value='';autoGrow();
+  inp.value='';autoGrow();hideMentionBox();
   const body={text:v};
   if(meta)body.meta=meta;
-  if(sel.indexOf('group:')===0){
-    await api('/api/groups/'+sel.slice(6)+'/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  } else {
-    await api('/api/chat/'+sel,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  try{
+    if(isGroup){
+      await api('/api/groups/'+sel.slice(6)+'/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    } else {
+      await api('/api/chat/'+sel,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    }
+  }catch(e){
+    // Grup di-hold di antara refresh dan kirim (API 403): kembalikan
+    // teks supaya tidak hilang, tampilkan alasannya.
+    inp.value=v;autoGrow();
+    const err=document.getElementById('sendErr');
+    err.textContent=(e&&e.message==='403')?'Grup sedang di-hold — pesan tidak dikirim.':'Gagal mengirim ('+(e&&e.message||'tidak bisa terhubung ke panel')+').';
+    err.classList.add('show');
+    return;
   }
   clearAttach();
   await loadLog(true);
@@ -1871,6 +2105,11 @@ class Handler(BaseHTTPRequestHandler):
             if not valid_group_id(gid) or not get_group(gid):
                 return self._json({"error": "group tidak ditemukan"}, 404)
             delete_group(gid)
+            # Bersihkan status hold retained di MQTT supaya client
+            # tidak menyimpan state grup yang sudah tidak ada.
+            if mqtt_client and mqtt_connected:
+                mqtt_client.publish(f"{TOPIC_PREFIX}/group/{gid}/status",
+                                    "", qos=1, retain=True)
             return self._json({"ok": True})
         return self._json({"error": "not found"}, 404)
 
@@ -1951,13 +2190,28 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"error": "text kosong"}, 400)
                 if data.get("meta") and not meta:
                     return self._json({"error": "media tidak valid"}, 400)
-                return self._json({"msg_id": publish_group(group, text, meta)})
+                try:
+                    return self._json({"msg_id": publish_group(group, text, meta)})
+                except ValueError as e:
+                    return self._json({"error": str(e)}, 403)
+            if len(parts) == 2 and parts[1] == "hold":
+                group = set_group_hold(gid, True, by="panel")
+                publish_hold_status(group)
+                publish_group(group, "Grup di-hold", meta={"kind": "system"})
+                return self._json({"ok": True, "group": group})
+            if len(parts) == 2 and parts[1] == "unhold":
+                group = set_group_hold(gid, False, by="panel")
+                publish_hold_status(group)
+                publish_group(group, "Grup dibuka kembali", meta={"kind": "system"})
+                return self._json({"ok": True, "group": group})
             if len(parts) == 2 and parts[1] == "polls":
                 question = (data.get("question") or "").strip()
                 options = [(o or "").strip() for o in (data.get("options") or [])]
                 options = [o for o in options if o]
                 if not question or len(options) < 2 or len(options) > 10:
                     return self._json({"error": "pertanyaan + minimal 2 opsi (maks 10) wajib diisi"}, 400)
+                if group.get("held"):
+                    return self._json({"error": "Grup sedang di-hold — polling tidak dibuat"}, 403)
                 poll = create_poll(gid, question, options, created_by="panel")
                 publish_group(group, question, meta={"kind": "poll", "poll_id": poll["id"],
                                                      "question": question, "options": options})
@@ -1975,7 +2229,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"error": "polling tidak ditemukan"}, 404)
                 poll, was_open = close_poll(poll["id"])
                 if was_open:
-                    publish_group(group, "Polling ditutup: " + poll["question"])
+                    publish_group(group, "Polling ditutup: " + poll["question"],
+                                  meta={"kind": "system"})
                 return self._json({"ok": True, "poll": poll})
             if len(parts) == 2 and parts[1] == "files":
                 rel = (data.get("path") or "").strip()

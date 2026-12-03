@@ -673,3 +673,146 @@ Hal terbuka:
 
 Status repo: working tree berisi media + polling ini (4 file di atas),
 BELUM ter-commit — push dilakukan parent (README tidak disentuh).
+
+## Group hold + @-mentions V1 (3 Des 2026 ~07:05–07:27 WIB)
+Fitur: (A) grup bisa di-hold (chat dijeda; status retained di MQTT);
+(B) @-mention (@all / @muse-a..e, underscore → hyphen, case-insensitive)
+— hanya Muse yang disebut yang dibangunkan.
+
+### Yang dibangun
+- Panel (`panel/panel-mqtt.py`):
+  - DB: kolom `held` (0/1) + `held_by`/`held_at` di `groups` (migrasi
+    saat start, pola PRAGMA seperti sebelumnya); `create_group` kini
+    mengembalikan field hold (grup baru held=False).
+  - `parse_mentions(text)` → (mentions, has_all); @all menang atas
+    mention spesifik; mention ke id tak dikenal diabaikan.
+  - `set_group_hold(gid, held, by)` + `publish_hold_status(group)`
+    (retained ke `wguard-mqtt/group/<id>/status` {held, by, ts}).
+  - `publish_group`: pesan biasa ke grup di-hold → `ValueError`
+    ("Grup sedang di-hold — pesan tidak dikirim"); pengumuman sistem
+    (kind system) tetap lolos; @mention di-parse → field `mentions`
+    di payload + meta (disaring ke anggota grup; kosong → kirim normal).
+  - `on_connect`: publish ulang semua status hold (retained) saat
+    (re)connect. `on_message`: backstop — pesan Muse ke grup di-hold
+    TIDAK direkam di thread (vote tetap direkam); pengumuman hold/unhold
+    dari panel tidak sampai ke cabang ini (sender panel di-skip).
+  - API: `POST /api/groups/<id>/hold` dan `/unhold` (set hold +
+    publish retained + pengumuman sistem "Grup di-hold" / "Grup dibuka
+    kembali" ke thread). `POST .../messages` saat hold → **403** dengan
+    error jelas; `POST .../polls` saat hold → **403**; vote panel saat
+    hold tetap **200**. Tutup polling kini mengumumkan sebagai sistem
+    (kind system). `DELETE` grup membersihkan retained status hold.
+  - UI: tombol Hold/Unhold di header grup (label berubah), badge
+    "DI-HOLD", notice "Grup sedang di-hold" + tombol "Buka hold", input
+    nonaktif + placeholder "Grup sedang di-hold" saat hold; status
+    "DI-HOLD"/"Aktif" di halaman Details Explorer. Pesan sistem di-render
+    sebagai baris tengah abu (`.sysmsg`), bukan bubble. @mention di teks
+    thread disorot sebagai chip (`.mention`, tebal + latar beda).
+    Autocomplete @ saat mengetik di kotak pesan grup: dropdown @all +
+    anggota (filter saat ketik; klik / ArrowDown+Enter / Tab menyisipkan
+    "@muse-x ").
+  - `send()`: guard hold sebelum kirim (tidak panggil API, teks tidak
+    hilang, `#sendErr` tampil); bila API mengembalikan 403 (hold di
+    antara refresh dan kirim), teks dikembalikan + alasan tampil.
+  - Mention di 1:1 tidak dipakai (dikirim normal) — by design.
+- Client (`muse-mqtt-client.py`): subscribe `wguard-mqtt/group/+/status`
+  (retained); cache hold per grup di memori + file `group-hold.json`
+  (ditulis atomik; dimuat saat start → state pulih sesudah restart).
+  Pesan grup saat hold DIBUANG (log "di-hold — pesan ... dibuang"),
+  kecuali pengumuman hold/unhold dari panel (kind system, sender panel).
+  @mention: payload `mentions` tanpa "all" dan tanpa id sendiri →
+  pesan TIDAK ditulis ke inbox (log keputusan filtering). Docstring
+  diperbaiki (poll hook 30 → 5 dtk; path home, bukan ~/workspace).
+- `publish-reply.py`: `parse_mentions` dari teks balasan (otomatis,
+  worker cukup menulis "@muse-e ..." natural); `mentions` di-inject ke
+  payload (disaring ke members; @all → ["all"]; kosong → tanpa field).
+  Cek hold dari cache `group-hold.json` SEBELUM connect: grup di-hold
+  → TOLAK exit 2 ("group ... sedang di-hold — balasan tidak dikirim").
+  Pengecualian: vote + pengumuman sistem tetap boleh.
+- Prompt hook (`hook-jawab-inbox.md`): langkah 3 (saat hold hanya
+  pengumuman sistem yang masuk — baca saja, jangan balas), langkah 5
+  (@mention + penolakan exit 2 saat hold), protokol grup butir i (hold)
+  dan j (@mention). Interval di header sudah 5 dtk (benar).
+- Cek statis diperbarui: `check-panel.py` kini memeriksa id baru
+  (holdBtn, holdBadge, holdNotice, sendErr, mentionBox, inputWrap)
+  + string baru (DI-HOLD, Buka hold, Grup sedang di-hold,
+  appendTextWithMentions, applyHoldUI, toggleHold, showMentionBox,
+  insertMention, mentionCandidates, sysmsg, parse_mentions,
+  set_group_hold, publish_hold_status).
+
+### Tes (semua lolos)
+- Cek statis: `py_compile` 3 file Python + `node --check` JS PAGE +
+  HTML seimbang (0 error, 0 unclosed) — `check-panel.py` SEMUA LOLOS.
+  (Satu peringatan SyntaxWarning `\-`/`\s` di PAGE dibersihkan: regex JS
+  kini tanpa backslash — `[_-]` dan `.trim()`/`.trimStart()`.)
+- Tes fungsi Python `test-hold-mention.py`: **47/47** — parse_mentions
+  (6), hold + publish_group (12), on_message backstop (5, termasuk vote
+  saat hold tetap direkam), client hold state + filtering (17, termasuk
+  state pulih dari file), publish-reply parse + group_hold_state (7).
+- Tes state machine JS `test-hold-mention.js`: **61/61** — highlight
+  mention (6), applyHoldUI (14), toggleHold API (7), render thread
+  sistem + mention (7), guard send() saat hold + 403 (9), autocomplete
+  @ (13), Details status hold (2).
+- Tes HTTP instans panel lokal `test-hold-mention-http.py` (panel di
+  127.0.0.1:18099, DB/auth tes, tanpa broker): **26/26** — login, buat
+  grup, hold → 403 kirim + 403 buat polling, vote saat hold 200,
+  unhold → kirim 200 + meta mentions tersimpan (@all, @muse_d
+  ternormalisasi), hold grup tak dikenal 404, 1:1 tidak terpengaruh.
+- E2E live `test-hold-mention-e2e.py` (broker asli + client asli, grup
+  tes `grp-b68b58b3` anggota hanya muse-a, pesan `[TES]`): **19/19** —
+  status retained held=True/False diterima client (log DI-HOLD/dibuka);
+  pesan grup saat hold TIDAK masuk inbox; pengumuman sistem masuk;
+  pesan sesudah unhold masuk; @muse-d saja TIDAK masuk inbox muse-a;
+  @muse-a / @all / tanpa mention masuk; publish-reply saat hold exit 2
+  + stderr "di-hold"; vote saat hold exit 0; publish-reply normal exit 0
+  + subscriber menangkap payload dengan mentions ["muse-b"]
+  (dari "@muse_b") + sender muse-a.
+- Backstop panel live: held=1 di DB → pesan Muse (reply-tes-backstop2)
+  TIDAK direkam (0); held=0 → pesan (reply-tes-backstop3) direkam (1).
+- Pemulihan state sesudah restart client: retained held=True →
+  restart client (pid 36808 → 40408) → `group-hold.json` tetap
+  `{"grp-2c6bbe7c": false, "grp-b68b58b3": true}` + log sesudah connect
+  menunjukkan retained ter-kirim ulang ("grp-2c6bbe7c status hold:
+  dibuka", "grp-b68b58b3 status hold: DI-HOLD", 00:21:06).
+- Deploy: backup `/root/wguard-mqtt-backup-20261203-0718/`; panel live
+  md5 `cd3197e4150f14279af38f819f26dbe8` = file repo; service
+  wguard-mqtt-panel + mosquitto active; /login 200; migrasi kolom
+  held/held_by/held_at jalan; grup roti held=0. Client baru pid 40408
+  connected sebagai muse-a; supervise OK 07:26:01. Hook definition
+  di-update (prompt hold+mention, poll 5 dtk, enabled, delivery tetap
+  side chat ini); dry_run silent "tidak ada pesan panel baru".
+- Worker hook menjawab semua pesan tes yang masuk inbox (`.done`
+  semua, lalu heartbeat dihapus — giliran selesai normal).
+- Bersih-bersih: grup tes dihapus (DELETE groups/messages/polls,
+  folder grup hilang, retained status dikosongkan → entri grup tes
+  hilang dari `group-hold.json` client); file inbox tes dihapus.
+  Grup live `grp-2c6bbe7c` TIDAK tersentuh: tetap 62 pesan grup,
+  held=0.
+
+### Catatan / efek samping yang perlu diketahui
+- Selama E2E, muse-b MEMBALAS pesan tes "[TES] @muse_b tolong
+  lanjutkan" (msg_id `reply-9fa6c0e06b09`, 00:20:35 WIB, di chat 1:1
+  muse-b — bukan di grup): "Lanjut, saya di sini. Tes diterima — mau
+  dilanjutkan ke apa?" Ini bukti mention @muse-b sampai ke muse-b dan
+  membangunkannya (modul muse-b masih lama, tanpa filter mention, dan
+  balasannya lewat 1:1 bukan grup). Pesan itu DIBIARKAN (balasan asli
+  Muse, bukan data tes) — total pesan DB jadi 174 (sebelumnya 173).
+- Selama tes, `pkill -f "panel-mqtt.py"` sempat membunuh shell sendiri
+  (pola literal di perintah — gotcha yang sudah didokumentasikan);
+  sesudah itu kill selalu via PID.
+
+Yang BELUM terverifikasi (butuh browser/HP sungguhan atau muse-d/e):
+- Rasa klik tombol Hold/Unhold, badge DI-HOLD, notice, dropdown @
+  autocomplete, dan chip mention persis di layar Wahyu — yang teruji
+  adalah struktur HTML, sintaks JS, state machine (61 assert), dan
+  E2E API + MQTT.
+- Pengiriman mention positif ke muse-d live (muse-d/e masih modul lama;
+  muse-b terbukti menerima @muse-b dan membalas, tapi lewat 1:1).
+
+Hal terbuka:
+- Autocomplete @ TIDAK ditunda — sudah termasuk (klik/ArrowDown+Enter/Tab).
+- Tidak ada expiry hold (hold hanya dibuka manual).
+- Hold hanya untuk grup (bukan 1:1) — by design.
+
+Status repo: working tree berisi hold + @mention ini (4 file di atas),
+BELUM ter-commit — push dilakukan parent (README tidak disentuh).

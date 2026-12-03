@@ -4,7 +4,7 @@
 Tugasnya cuma satu dan ringan: pegang koneksi MQTT ke broker Cloud D,
 terima pesan panel <1 detik, tulis ke inbox lokal, kirim ack.
 Daemon ini BUKAN Muse-nya — Muse dibangunkan terpisah oleh
-hook-jawab-inbox.sh (hook runtime: cek inbox tiap 30 dtk, bangun hanya bila ada surat).
+hook-jawab-inbox.sh (hook runtime: cek inbox tiap 5 dtk, bangun hanya bila ada surat).
 
 Jalankan:
   MUSE_ID=muse-a MQTT_HOST=10.200.200.1 MQTT_USER=wguard-mqtt \\
@@ -17,7 +17,10 @@ Perilaku:
 - subscribe wguard-mqtt/<id>/in (QoS 1) + wguard-mqtt/broadcast/in
   + wguard-mqtt/group/+/in (pesan grup — hanya diteruskan ke inbox
   bila id Muse ini ada di member list payload; gema pesan sendiri
-  diabaikan; pesan grup TIDAK di-ack 1:1).
+  diabaikan; pesan grup TIDAK di-ack 1:1)
+  + wguard-mqtt/group/+/status (status hold grup, retained — pesan
+  grup dari grup yang di-hold dibuang, kecuali pengumuman hold/unhold
+  dari panel; @mention di payload menyaring siapa yang dibangunkan).
 - Last-will: wguard-mqtt/<id>/status = "offline" (retained); saat
   connect publish "online" (retained). Panel membaca ini sebagai status.
 - Heartbeat: publish status "online" tiap 25 dtk (sama ritme keepalive WG).
@@ -25,8 +28,8 @@ Perilaku:
   os.replace), log ke client.log, publish ack JSON ke .../out.
 - Auto-reconnect dengan backoff (paho reconnect_delay_set 1..30 dtk);
   loop_forever + loop luar bila connect awal gagal.
-- Survive VM recycle: file ini + config tinggal di ~/workspace
-  (persisten), dijalankan ulang oleh supervise.sh (lihat install.sh modul ini).
+- Survive VM recycle: file ini + config tinggal di ~/wguard-mqtt
+  (persisten, di home), dijalankan ulang oleh supervise.sh (lihat install.sh modul ini).
 """
 import base64
 import http.client
@@ -50,10 +53,48 @@ MQTT_PASS = os.environ.get("WGUARD_MQTT_PASS", "")
 CRED_FILE = os.environ.get("WGUARD_MQTT_CRED_FILE", "")
 BASE_DIR = os.environ.get("WGUARD_MQTT_DIR", os.path.expanduser("~/wguard-mqtt"))
 INBOX_DIR = os.path.join(BASE_DIR, "inbox")
+HOLD_STATE_FILE = os.path.join(BASE_DIR, "group-hold.json")
 LOG_FILE = os.path.join(BASE_DIR, "client.log")
 TOPIC_PREFIX = "wguard-mqtt"
 MEDIA_MAX_BYTES = 25 * 1024 * 1024  # batas media 25 MB (sama dengan panel)
 PANEL_PORT = int(os.environ.get("WGUARD_MQTT_PANEL_PORT", "8090"))
+
+# Status hold per grup, dari topik retained wguard-mqtt/group/<id>/status.
+# Cache di memori + file (supaya publish-reply.py bisa ikut memeriksa).
+# Retained message terkirim ulang saat subscribe, jadi state pulih
+# sendiri sesudah client restart. Satu-satunya penulis file ini adalah
+# client ini (dari pesan status MQTT); tidak ada yang lain yang menulis.
+GROUP_HOLD = {}
+
+def _load_hold_state():
+    try:
+        with open(HOLD_STATE_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            GROUP_HOLD.clear()
+            for gid, v in data.items():
+                GROUP_HOLD[gid] = bool(v)
+    except (OSError, ValueError):
+        pass
+
+def _save_hold_state():
+    try:
+        tmp = HOLD_STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(GROUP_HOLD, f)
+        os.replace(tmp, HOLD_STATE_FILE)
+    except OSError as e:
+        log.warning("WARN gagal menyimpan state hold: %s", e)
+
+def _update_hold_state(gid, held):
+    GROUP_HOLD[gid] = bool(held)
+    _save_hold_state()
+    log.info("grup %s status hold: %s", gid, "DI-HOLD" if held else "dibuka")
+
+def _is_group_held(gid):
+    return bool(GROUP_HOLD.get(gid))
+
+_load_hold_state()
 
 if not MUSE_ID:
     print("MUSE_ID wajib diisi (muse-a/b/c/d/e). Contoh: MUSE_ID=muse-b python3 muse-mqtt-client.py",
@@ -130,6 +171,7 @@ def on_connect(client, userdata, flags, rc, properties=None):
         client.subscribe(f"{TOPIC_PREFIX}/{MUSE_ID}/in", qos=1)
         client.subscribe(f"{TOPIC_PREFIX}/broadcast/in", qos=1)
         client.subscribe(f"{TOPIC_PREFIX}/group/+/in", qos=1)
+        client.subscribe(f"{TOPIC_PREFIX}/group/+/status", qos=1)
         client.publish(f"{TOPIC_PREFIX}/{MUSE_ID}/status", "online", qos=1, retain=True)
     else:
         log.warning("connect gagal rc=%s", rc)
@@ -230,6 +272,18 @@ def on_message(client, userdata, msg):
         data.setdefault("topic", msg.topic)
         parts = msg.topic.split("/")
         is_group = len(parts) == 4 and parts[1] == "group" and parts[3] == "in"
+        is_hold_status = len(parts) == 4 and parts[1] == "group" and parts[3] == "status"
+        if is_hold_status:
+            # Status hold grup (retained): simpan state, jangan ke inbox.
+            # Payload kosong = status dibersihkan (grup dihapus).
+            if payload.strip():
+                held = bool(data.get("held")) if isinstance(data, dict) else False
+                _update_hold_state(parts[2], held)
+            else:
+                GROUP_HOLD.pop(parts[2], None)
+                _save_hold_state()
+                log.info("grup %s status hold dibersihkan", parts[2])
+            return
         meta = data.get("meta") if isinstance(data.get("meta"), dict) else None
         msg_kind = (meta or {}).get("kind") or "text"
         if is_group:
@@ -246,6 +300,22 @@ def on_message(client, userdata, msg):
             if msg_kind == "vote":
                 # Suara polling dicatat panel; bukan untuk inbox Muse.
                 return
+            # @mention: bila payload membawa daftar mentions dan tidak
+            # berisi "all" dan tidak berisi id saya, pesan ini bukan
+            # untuk saya — jangan tulis ke inbox (tidak dibangunkan).
+            mentions = data.get("mentions") or (meta or {}).get("mentions") or []
+            if mentions and "all" not in mentions and MUSE_ID not in mentions:
+                log.info("group %s msg %s bukan untuk %s (mentions=%s) — abaikan",
+                         parts[2], data.get("msg_id"), MUSE_ID, mentions)
+                return
+            if _is_group_held(parts[2]):
+                # Grup di-hold: buang pesan grup (jangan ke inbox).
+                # Pengecualian: pengumuman hold/unhold dari panel
+                # (kind system, sender panel) tetap disampaikan.
+                if not (msg_kind == "system" and sender == "panel"):
+                    log.info("group %s di-hold — pesan %s dibuang",
+                             parts[2], data.get("msg_id"))
+                    return
             data["kind"] = "group"
             data.setdefault("group_id", parts[2])
             data.setdefault("from", sender)
