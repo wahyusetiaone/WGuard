@@ -920,3 +920,73 @@ Hal terbuka:
   upload tidak berubah untuk audio (sudah didukung sejak V1 media).
 - Tidak ada perubahan perilaku lain: modal polling, hold, @mention,
   batas 25 MB, dan alur kirim media tidak berubah.
+
+## Hold dipindah ke Explorer > Settings (3 Des 2026 ~08:16–08:21 WIB)
+
+Permintaan Wahyu: kontrol Hold grup masuk ke Explorer, menu Settings.
+
+### Yang diubah (panel saja, fungsi hold TIDAK berubah)
+- Menu baru **Settings** di Explorer, sejajar Details / File / Anggota (ikon gear
+  SVG `SVG_GEAR`, label "Settings"). Halaman baru `#expSettings` (`renderExpSettings`).
+- Halaman Settings V1 berisi kontrol Hold/Unhold (toggle `#holdToggle`, satu-satunya
+  kontrol hold) + penjelasan: "Saat di-hold, tidak ada yang bisa chat di grup ini
+  sampai dibuka kembali." Label toggle mengikuti status ("Hold" saat aktif,
+  "Buka hold" saat di-hold); `applyHoldUI()` me-render ulang halaman Settings
+  bila sedang dibuka, dan `renderExplorerCurrent()` menyegarkannya tiap refresh.
+- **Tombol Hold/Unhold di header grup DIHAPUS** — tidak ada lagi `holdBtn` di PAGE
+  (grep: 0 kemunculan). Badge "DI-HOLD" tetap di header (indikator status).
+- Notice saat hold: tombol "Buka hold" diganti "Buka pengaturan" (`openHoldSettings()`)
+  — membuka Explorer di halaman Settings, bukan tombol unhold kedua.
+- Status hold di halaman Details Explorer tetap tampil (DI-HOLD / Aktif).
+- API hold/unhold, retained MQTT `wguard-mqtt/group/<id>/status`, penegakan
+  panel/client, pengumuman sistem "Grup di-hold"/"Grup dibuka kembali" TIDAK berubah.
+
+### Bukti tes (3 Des 2026, WIB)
+- Statis: `check-panel.py` SEMUA LOLOS (py_compile, node --check, HTML 0 error/
+  0 tak tertutup, id kunci 1x termasuk `expSettings`; string Settings/holdToggle/
+  SVG_GEAR/renderExpSettings/openHoldSettings/Buka pengaturan/setRow/setNote ada;
+  `id="holdBtn"` dan `holdBtn` TIDAK ada).
+- JS state machine `test-hold-mention.js` (diperbarui): **75/75 assert, 0 gagal** —
+  menu Explorer 4 item (Details, File, Anggota, Settings); klik Settings membuka
+  halaman; toggle label Hold/Buka hold mengikuti status; klik toggle memanggil
+  POST /hold (wiring onclick teruji); `openHoldSettings()` membuka Explorer di
+  halaman Settings; badge DI-HOLD + notice + input nonaktif tetap; regresi hold
+  (guard send 403, vote tetap jalan, pengumuman sistem, @mention, autocomplete,
+  Details) tetap lolos.
+- Regresi: `test-media-poll.js` 46/46, `test-attach-menu.js` 46/46,
+  `test-hold-mention.py` 47/47, `test-attach-menu-http.py` 42/42.
+- HTTP panel lokal `test-hold-mention-http.py` (diperbarui, +7 assert PAGE):
+  **33/33 assert, 0 gagal** — halaman yang disajikan berisi `expSettings`,
+  `renderExpSettings`, `openHoldSettings`, "Buka pengaturan"; TIDAK berisi
+  `holdBtn`; hold/unhold API, 403 saat hold, vote saat hold, mention tetap jalan.
+- E2E live `test-hold-mention-e2e.py` (grup tes `grp-b68b58b3`, hanya muse-a):
+  **19/19 assert, 0 gagal** — status retained, pesan saat hold dibuang,
+  pengumuman sistem tetap sampai, unhold → pesan mengalir, filtering @mention,
+  publish-reply exit 2 saat hold, vote exit 0.
+- Deploy: backup `/root/wguard-mqtt-backup-20261203-settings/`; panel live md5
+  `65326bd5cedcfe560173a79e434923a2` = file repo; `wguard-mqtt-panel` active;
+  `/login` 200; halaman yang disajikan (login + GET /) terverifikasi berisi
+  Settings dan TANPA holdBtn. Client Muse A tidak diubah (pid 40408, tetap
+  terhubung); restart panel mem-publish ulang status hold retained (log client
+  mencatat DI-HOLD untuk grup roti).
+- Bersih-bersih: grup tes tidak ada di DB panel (0 pesan); retained status
+  `grp-b68b58b3` dikosongkan + entri dihapus dari `group-hold.json`; file inbox
+  tes dihapus (termasuk 18 sisa tes 1–2 Des). Grup live `grp-2c6bbe7c` TIDAK
+  disentuh: tetap held=1 (Wahyu sendiri yang hold, pengumuman id 218),
+  63 pesan, 0 polls.
+
+### Catatan / efek samping yang perlu diketahui
+- Efek samping E2E (bukan bug): muse-b membalas lagi "[TES] @muse_b..." (pesan
+  id 219, "Siap, lanjut. Tes diterima, muse-b di sini.") di chat 1:1 — modulnya
+  masih lama, jadi mention grup sampai ke inbox-nya dan membangunkannya. Pesan
+  itu DIBIARKAN (balasan asli Muse).
+- Grup roti sedang DI-HOLD oleh Wahyu sendiri (sejak ~08:14 WIB, sebelum deploy
+  ini) — deploy tidak mengubah status itu; client log mencatat pesan Muse ke
+  grup roti dibuang selama hold, sesuai desain.
+
+Hal terbuka:
+- Rasa menu Settings + toggle hold di layar Wahyu belum terverifikasi tanpa
+  browser/HP sungguhan; yang teruji struktur HTML, sintaks JS, state machine
+  (75 assert), HTTP (33 assert), dan E2E API + MQTT (19 assert).
+- Tidak ada perubahan perilaku lain: @mention, menu lampiran, polling,
+  batas 25 MB, dan alur kirim media tidak berubah.
