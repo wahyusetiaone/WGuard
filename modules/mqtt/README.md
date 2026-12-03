@@ -136,7 +136,7 @@ recycle) memicu supervise WGuard, yang memulihkan sisanya sendiri.
 Menjalankan ulang `bash modules/mqtt/install.sh` (kredensial sudah ada,
 tidak minta password lagi) juga memulihkan semuanya.
 
-## Menjawab inbox (hook, poll 30 detik)
+## Menjawab inbox (hook, poll 5 detik)
 
 Pesan yang sampai inbox belum berarti dijawab. Supaya Muse ini
 membalas pesan panel, `install.sh` memasang — sama wajibnya seperti
@@ -148,14 +148,14 @@ supervise:
   Identitas dibaca dari `~/wguard-mqtt/muse-id`
   (ditulis `install.sh`), bukan default muse-a.
 - `~/hooks/scripts/wguard-mqtt-jawab-inbox.sh` — script polling hook:
-  scan `inbox/*.json` tiap 30 detik; ada pesan baru -> `wake`
+  scan `inbox/*.json` tiap 5 detik; ada pesan baru -> `wake`
   (bangunkan Muse), kosong -> `silent` (Muse tetap tidur).
   Salinan kanonisnya di `~/wguard-mqtt/hook-jawab-inbox.sh`;
   `supervise.sh` memastikan file di `~/hooks/scripts/` tetap ada
   (pulihkan bila hilang — blok pantau hook, dalam gate flag yang sama
   seperti client).
 - `~/wguard-mqtt/hook-jawab-inbox.md` — definisi hook
-  jawab-inbox: id `wguard-mqtt-jawab-inbox`, poll 30 detik,
+  jawab-inbox: id `wguard-mqtt-jawab-inbox`, poll 5 detik,
   berisi instruksi worker lengkap (scan inbox, klaim `.claimed` dulu
   supaya tidak dijawab dua kali, jawab, kirim via `publish-reply.py`,
   tandai `.done` + hapus klaim, diam kalau kosong).
@@ -170,7 +170,7 @@ pernah dijawab.
 Hook ini MENGGANTIKAN cron jawab-inbox 2 menit (dihapus 1 Des 2026):
 cron membangunkan Muse tiap 2 menit walau inbox kosong (720x sehari);
 hook hanya membangunkan bila ada pesan baru, dan jawabannya sampai
-~30 detik + waktu kerja Muse sendiri. File `cron-jawab-inbox.md` dan
+~5 detik + waktu kerja Muse sendiri. File `cron-jawab-inbox.md` dan
 `hook-check-inbox.py` (mekanisme TRIGGER lama) sudah dihapus dari modul.
 
 Cara kerja hook-nya: script scan `inbox/*.json` yang belum punya
@@ -224,10 +224,10 @@ kalau worker aktif sudah >10 menit — lihat TEST-RESULTS.)
   anggota menerimanya; panel merekamnya di thread grup.
 - Last-will: `wguard-mqtt/<id>/status` = `offline` (retained); saat
   connect publish `online` (retained). Panel membaca ini sebagai status.
-- `hook-jawab-inbox.sh` (hook runtime) cek inbox tiap 30 detik;
+- `hook-jawab-inbox.sh` (hook runtime) cek inbox tiap 5 detik;
   ada surat baru -> `wake` (bangunkan Muse), kosong -> `silent`.
   Hook ini polling ringan, bukan live stream: pesan panel -> inbox
-  <1 dtk via MQTT, inbox -> jawaban Muse sampai ~30 detik (interval
+  <1 dtk via MQTT, inbox -> jawaban Muse sampai ~5 detik (interval
   poll hook) + waktu kerja Muse sendiri.
 
 ## Sistem grup multi-Muse (V1, generic)
@@ -292,9 +292,9 @@ Lalu kirim pesan tes dari panel ke Muse ini, cek `ls ~/wguard-mqtt/inbox/`.
 | File | Keterangan |
 |---|---|
 | `muse-mqtt-client.py` | Daemon client MQTT (QoS 1, last-will, heartbeat 25 dtk, inbox atomik, auto-reconnect). |
-| `hook-jawab-inbox.sh` | Script polling hook: `wake` hanya bila ada surat baru, `silent` bila kosong (poll 30 dtk). |
+| `hook-jawab-inbox.sh` | Script polling hook: `wake` hanya bila ada surat baru, `silent` bila kosong (poll 5 dtk). |
 | `publish-reply.py` | Pengirim balasan ke `.../out` via SOCKS5 (dipakai hook jawab-inbox). |
-| `hook-jawab-inbox.md` | Definisi hook jawab-inbox (id `wguard-mqtt-jawab-inbox`, poll 30 detik, `{MUSE_ID}` diganti saat install). |
+| `hook-jawab-inbox.md` | Definisi hook jawab-inbox (id `wguard-mqtt-jawab-inbox`, poll 5 detik, `{MUSE_ID}` diganti saat install). |
 | `mqtt-supervise-block.sh` | Blok MQTT untuk supervise WGuard (fungsi `supervise_mqtt()`, gate flag, rantai tunnel → client → hook). |
 | `mqtt-splice-supervise.py` | Penyisip idempotent blok MQTT ke `~/wg-userspace/supervise.sh` (marker `# BEGIN/END WGUARD-MQTT`). |
 | `install.sh` | Installer modul + pendaftar supervise/keep-alive (identitas dari `wg-muse.conf`, splice blok MQTT). |

@@ -78,17 +78,17 @@
 #   memicu supervise, yang memulihkan sisanya sendiri. Menjalankan
 #   ulang install.sh (idempotent) juga memulihkan semuanya.
 #
-# HOOK JAWAB-INBOX (wg-mqtt, poll 30 detik) — WAJIB saat install:
+# HOOK JAWAB-INBOX (wg-mqtt, poll 5 detik) — WAJIB saat install:
 #   install.sh memasang publish-reply.py + hook-jawab-inbox.md
 #   (definisi hook, id sudah diganti id Muse ini) ke $BASE, dan script
 #   polling hook-jawab-inbox.sh ke ~/hooks/scripts/.
 #   Shell TIDAK BISA membuat runtime hook — Muse yang menjalankan
 #   install WAJIB membuat hook itu sendiri sekali saja dari file
-#   tersebut (id wguard-mqtt-jawab-inbox, poll 30 detik).
+#   tersebut (id wguard-mqtt-jawab-inbox, poll 5 detik).
 #   Tanpa hook itu, pesan panel hanya sampai inbox, tidak pernah dijawab.
 #   Hook MENGGANTIKAN cron jawab-inbox 2 menit: cron membangunkan Muse
 #   tiap 2 menit walau inbox kosong; hook hanya membangunkan bila ada
-#   pesan panel baru (script ringan cek inbox tiap 30 detik).
+#   pesan panel baru (script ringan cek inbox tiap 5 detik).
 #
 # Env yang dihormati (opsional):
 #   MQTT_PASS, MUSE_ID (override darurat), WGUARD_MQTT_HOST (default
@@ -180,7 +180,7 @@ sed "s/{MUSE_ID}/$MUSE_ID/g" "$SCRIPT_DIR/hook-jawab-inbox.md" > "$BASE/hook-jaw
 mkdir -p "$HOME/hooks/scripts"
 cp "$BASE/hook-jawab-inbox.sh" "$HOME/hooks/scripts/wguard-mqtt-jawab-inbox.sh"
 chmod +x "$HOME/hooks/scripts/wguard-mqtt-jawab-inbox.sh"
-echo "hook jawab-inbox: $BASE/hook-jawab-inbox.md (id wguard-mqtt-jawab-inbox, poll 30 detik)"
+echo "hook jawab-inbox: $BASE/hook-jawab-inbox.md (id wguard-mqtt-jawab-inbox, poll 5 detik)"
 
 echo "== [$MUSE_ID] install paho-mqtt =="
 python3 -c "import paho.mqtt.client" 2>/dev/null || pip3 install --break-system-packages paho-mqtt 2>/dev/null || pip3 install paho-mqtt
@@ -248,14 +248,14 @@ echo "Tanpa tugas ini, supervise tidak terpanggil setelah VM diganti."
 
 # ---------- 6b. Hook jawab-inbox (WAJIB — seperti supervise) ----------
 # Shell tidak bisa membuat runtime hook; Muse yang menjalankan install
-# ini WAJIB memastikan hook wguard-mqtt-jawab-inbox (poll 30 detik)
+# ini WAJIB memastikan hook wguard-mqtt-jawab-inbox (poll 5 detik)
 # sudah ada — cek dulu (daftar hook), kalau belum ada buat dari
 # $BASE/hook-jawab-inbox.md, sekali saja. Tanpa itu pesan panel hanya
 # sampai inbox, tidak pernah dijawab.
 echo ""
 echo "WAJIB — HOOK JAWAB-INBOX:"
 echo "Pastikan runtime hook ini sudah ada (cek daftar hook dulu):"
-echo "  id: wguard-mqtt-jawab-inbox | poll: 30 detik | timeout: 600 dtk"
+echo "  id: wguard-mqtt-jawab-inbox | poll: 5 detik | timeout: 600 dtk"
 echo "  judul: WGuard-MQTT — jawab inbox $MUSE_ID (hook)"
 echo "  script: ~/hooks/scripts/wguard-mqtt-jawab-inbox.sh"
 echo "  prompt: isi $BASE/hook-jawab-inbox.md (sudah berisi id Muse ini)."
