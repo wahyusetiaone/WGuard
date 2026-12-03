@@ -25,6 +25,10 @@ mengikuti gaya panel.py WGuard:
   Grup bisa di-hold (held=1: chat dijeda; status retained di
   wguard-mqtt/group/<id>/status). Pesan grup bisa @mention (@all /
   @muse-x — hanya Muse yang disebut yang dibangunkan).
+- Bagian Key di Explorer > Settings: isi /root/wguard-mqtt-credentials.txt
+  ditampilkan setelah password panel benar (POST /api/credentials, butuh
+  sesi + password, throttle 5 gagal/5 menit). Kredensial tidak pernah
+  ditulis ke log/DB/repo.
 - Status online = MQTT last-will retained di .../status (online/offline)
   + handshake WireGuard terakhir bila `wg show` tersedia.
 
@@ -77,6 +81,7 @@ MQTT_USER = os.environ.get("WGUARD_MQTT_USER", "wguard-mqtt")
 MQTT_PASS = os.environ.get("WGUARD_MQTT_PASS", "")
 CRED_FILE = os.environ.get("WGUARD_MQTT_CRED_FILE", "/var/www/wguard-mqtt/mqtt-cred.json")
 AUTH_FILE = os.environ.get("WGUARD_MQTT_AUTH_FILE", "/var/www/wguard-mqtt/panel-auth.json")
+CRED_TXT_FILE = os.environ.get("WGUARD_MQTT_CRED_TXT_FILE", "/root/wguard-mqtt-credentials.txt")
 DB_PATH = os.environ.get("WGUARD_MQTT_DB", "/var/www/wguard-mqtt/history.db")
 GROUPS_DIR = os.environ.get("WGUARD_MQTT_GROUPS_DIR", "/var/www/wguard-mqtt/groups")
 LISTEN_HOSTS = os.environ.get("WGUARD_MQTT_LISTEN", "10.200.200.1,127.0.0.1").split(",")
@@ -95,6 +100,7 @@ MEDIA_EXTS = {
 status = {m["id"]: {"online": False, "last_seen": 0, "last_will": "unknown"} for m in MUSES}
 status_lock = threading.Lock()
 sessions = {}  # token -> expiry
+cred_failures = []  # timestamp percobaan buka Key yang gagal (throttle 5/5 menit)
 mqtt_client = None
 mqtt_connected = False
 
@@ -620,6 +626,25 @@ def check_password(password):
                                  bytes.fromhex(auth["salt"]), 200000).hex()
     return hmac.compare_digest(digest, auth["hash"])
 
+def read_cred_txt():
+    """Parse /root/wguard-mqtt-credentials.txt (format 'Label: nilai').
+    Kembalikan list [{'label': ..., 'value': ...}] atau None bila file
+    tidak bisa dibaca. TIDAK PERNAH log nilainya."""
+    try:
+        items = []
+        with open(CRED_TXT_FILE) as f:
+            for line in f:
+                line = line.strip()
+                if ": " not in line:
+                    continue
+                label, _, value = line.partition(": ")
+                label, value = label.strip(), value.strip()
+                if label and value:
+                    items.append({"label": label, "value": value})
+        return items
+    except (FileNotFoundError, PermissionError, OSError):
+        return None
+
 def authed(handler):
     cookie = handler.headers.get("Cookie") or ""
     for part in cookie.split(";"):
@@ -921,6 +946,18 @@ border-bottom:1px solid #222;font-size:14px}
 .setRow .setLabel{flex:1}
 .setRow button{flex:none;padding:8px 14px;font-size:13px}
 .setNote{font-size:13px;color:#999;line-height:1.6;margin:10px 0}
+.keyHead{display:flex;align-items:center;gap:8px;margin:18px 0 4px;font-size:13px;
+font-weight:700;color:#ccc;text-transform:uppercase;letter-spacing:1px}
+.keyHead span{display:flex}
+.keyRow{display:flex;align-items:center;gap:10px;padding:10px 0;
+border-bottom:1px solid #222;font-size:14px}
+.keyRow .keyLabel{flex:none;width:110px;color:#999}
+.keyRow .keyVal{flex:1;font-family:monospace;word-break:break-all}
+.keyRow button{flex:none;padding:6px 10px;font-size:12px}
+.keyErr{color:#ff9c9c;font-size:13px;margin:8px 0}
+#keyPwBox{gap:8px;margin:8px 0}
+#keyPw{flex:1;min-width:0;padding:8px 10px;font-size:14px;background:#000;color:#eee;
+border:1px solid #555;border-radius:6px}
 #fileModalView{white-space:pre-wrap;word-break:break-word;background:#000;border:1px solid #333;
 border-radius:8px;padding:10px;max-height:50vh;overflow:auto;font-size:13px;margin:10px 0}
 #fileModalEdit{width:100%;min-height:50vh;font-family:monospace}
@@ -935,6 +972,10 @@ text-align:left;display:flex;align-items:center;gap:8px}
 #chatHead .st{font-size:13px;color:#bbb}
 #log{flex:1;overflow:auto;background:#000;border:1px solid #333;
 border-radius:8px;padding:12px;margin:0 0 10px;min-height:0}
+/* Sembunyikan scrollbar di tampilan chat (grup & 1:1): scroll tetap jalan
+   via wheel/touch/keyboard; tanpa indikator posisi. */
+#log,#inp{scrollbar-width:none;-ms-overflow-style:none}
+#log::-webkit-scrollbar,#inp::-webkit-scrollbar{display:none}
 #newMsgBtn{display:none;align-self:center;align-items:center;gap:6px;margin:0 0 8px;
 padding:6px 12px;font-size:13px;background:#222;color:#eee;border:1px solid #666;border-radius:999px}
 #newMsgBtn.show{display:inline-flex}
@@ -1171,6 +1212,9 @@ let groups=[];
 let currentGroup=null;   // objek grup aktif (diisi refresh)
 let musePresence={};     // id Muse -> {online, last_seen} (diisi refresh)
 let expPage=null;        // halaman Explorer yang dibuka: details/files/members/settings
+let keyCreds=null;      // null = Key terkunci; array = kredensial yang sudah dibuka
+let keyPwOpen=false;    // kolom password Key sedang ditampilkan
+let keyErr='';          // pesan error buka Key (generik, tanpa petunjuk)
 let expFilesCache=null;  // daftar file terakhir dari API
 let openFolders=new Set(); // path folder yang sedang dibuka di tree File
 let fileModalGid=null, fileModalPath=null, fileModalEditing=false;
@@ -1352,6 +1396,7 @@ const SVG_FILE='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stro
 const SVG_CHEVRON='<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 6l6 6-6 6"/></svg>';
 const SVG_USERS='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.5 3-5.5 6.5-5.5s6.5 2 6.5 5.5"/><circle cx="17" cy="9" r="2.5"/><path d="M16 14.6c2.8.3 5 2 5 4.4"/></svg>';
 const SVG_GEAR='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
+const SVG_KEY='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="16" r="4"/><path d="M11.5 12.5L20 4"/><path d="M16 8l2.5 2.5"/><path d="M19 5l2 2"/></svg>';
 const SVG_PENCIL='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>';
 const SVG_DISK='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/></svg>';
 function openGroupModal(){
@@ -1404,6 +1449,9 @@ function renderExpMenu(){
   });
 }
 function expOpen(page){
+  // Tinggalkan halaman Settings -> kunci lagi Key (kredensial tidak
+  // menetap di DOM).
+  if(page!=='settings'){keyCreds=null;keyPwOpen=false;keyErr='';}
   expPage=page;
   document.getElementById('explorer').classList.add('page');
   document.getElementById('expDetails').classList.toggle('on',page==='details');
@@ -1417,6 +1465,7 @@ function expOpen(page){
 }
 function expBack(){
   expPage=null;
+  keyCreds=null;keyPwOpen=false;keyErr='';
   document.getElementById('explorer').classList.remove('page');
 }
 function renderExplorerCurrent(){
@@ -1427,7 +1476,12 @@ function renderExplorerCurrent(){
   if(!currentGroup)return;
   if(expPage==='details')renderExpDetails();
   else if(expPage==='members')renderExpMembers();
-  else if(expPage==='settings')renderExpSettings();
+  else if(expPage==='settings'){
+    // Jangan render ulang saat password Key sedang diketik, supaya
+    // ketikan tidak hilang tiap refresh 5 detik.
+    const a=document.activeElement;
+    if(!(a&&a.id==='keyPw'))renderExpSettings();
+  }
 }
 function renderExpDetails(){
   const g=currentGroup;if(!g)return;
@@ -1463,6 +1517,93 @@ function renderExpSettings(){
   const note=document.createElement('p');note.className='setNote';
   note.textContent='Saat di-hold, tidak ada yang bisa chat di grup ini sampai dibuka kembali.';
   box.appendChild(note);
+  // Bagian Key (kredensial global) — terkunci secara default; kredensial
+  // TIDAK ada di DOM sebelum dibuka dengan password panel.
+  const kh=document.createElement('div');kh.className='keyHead';
+  const kic=document.createElement('span');kic.innerHTML=SVG_KEY;kh.appendChild(kic);
+  const kt=document.createElement('span');kt.textContent='Key';kh.appendChild(kt);
+  box.appendChild(kh);
+  const knote=document.createElement('p');knote.className='setNote';
+  knote.textContent='Kredensial global — sama untuk semua grup.';
+  box.appendChild(knote);
+  if(!keyCreds){
+    const row=document.createElement('div');row.className='setRow';
+    const lab=document.createElement('span');lab.className='setLabel';
+    lab.textContent='Kredensial';row.appendChild(lab);
+    const btn=document.createElement('button');btn.id='keyUnlockBtn';btn.className='ghost';
+    btn.textContent='Lihat kredensial';btn.onclick=()=>showKeyPw();
+    row.appendChild(btn);box.appendChild(row);
+    const pwBox=document.createElement('div');pwBox.id='keyPwBox';pwBox.style.display='none';
+    box.appendChild(pwBox);
+    if(keyPwOpen)buildKeyPwBox(pwBox);
+    if(keyErr){
+      const e=document.createElement('p');e.className='keyErr';e.textContent=keyErr;
+      box.appendChild(e);
+    }
+  }else{
+    keyCreds.forEach(c=>{
+      const row=document.createElement('div');row.className='keyRow';
+      const lab=document.createElement('span');lab.className='keyLabel';
+      lab.textContent=c.label;row.appendChild(lab);
+      const val=document.createElement('span');val.className='keyVal';
+      val.textContent=c.value;row.appendChild(val);
+      const cp=document.createElement('button');cp.className='ghost';cp.textContent='Salin';
+      cp.onclick=()=>copyKeyVal(c.value,cp);row.appendChild(cp);
+      box.appendChild(row);
+    });
+    const row=document.createElement('div');row.className='setRow';
+    const lab=document.createElement('span');lab.className='setLabel';
+    lab.textContent='';row.appendChild(lab);
+    const btn=document.createElement('button');btn.id='keyLockBtn';btn.className='ghost';
+    btn.textContent='Sembunyikan';
+    btn.onclick=()=>{keyCreds=null;keyPwOpen=false;keyErr='';renderExpSettings();};
+    row.appendChild(btn);box.appendChild(row);
+  }
+}
+function buildKeyPwBox(pwBox){
+  pwBox.innerHTML='';pwBox.style.display='flex';
+  const inp=document.createElement('input');inp.id='keyPw';inp.type='password';
+  inp.placeholder='Password panel';inp.autocomplete='current-password';
+  pwBox.appendChild(inp);
+  const btn=document.createElement('button');btn.textContent='Buka';btn.className='ghost';
+  btn.onclick=()=>unlockKey();pwBox.appendChild(btn);
+  inp.onkeydown=(e)=>{if(e.key==='Enter')unlockKey();};
+  return inp;
+}
+function showKeyPw(){
+  keyPwOpen=true;
+  const pwBox=document.getElementById('keyPwBox');if(!pwBox)return;
+  const inp=buildKeyPwBox(pwBox);inp.focus();
+}
+async function unlockKey(){
+  const inp=document.getElementById('keyPw');if(!inp)return;
+  const pw=inp.value;inp.value='';
+  try{
+    const d=await api('/api/credentials',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({password:pw})});
+    keyCreds=d.credentials||[];keyPwOpen=false;keyErr='';
+  }catch(e){
+    keyCreds=null;keyPwOpen=true;
+    keyErr=(e&&e.message==='401')?'Password salah.':'Gagal membuka kredensial.';
+  }
+  renderExpSettings();
+}
+function copyKeyVal(v,btn){
+  const done=()=>{if(btn){btn.textContent='Disalin';
+    setTimeout(()=>{btn.textContent='Salin';},1500);}};
+  const nav=(typeof navigator!=='undefined')?navigator:null;
+  if(nav&&nav.clipboard&&nav.clipboard.writeText){
+    nav.clipboard.writeText(v).then(done).catch(()=>copyKeyFallback(v,done));
+  }else copyKeyFallback(v,done);
+}
+function copyKeyFallback(v,done){
+  try{
+    const ta=document.createElement('textarea');ta.value=v;
+    ta.style.cssText='position:fixed;opacity:0';
+    document.body.appendChild(ta);ta.select();
+    document.execCommand('copy');document.body.removeChild(ta);done();
+  }catch(e){/* clipboard tidak tersedia */}
 }
 function renderExpMembers(){
   const g=currentGroup;if(!g)return;
@@ -2249,6 +2390,26 @@ class Handler(BaseHTTPRequestHandler):
             os.chmod(AUTH_FILE, 0o600)
             sessions.clear()  # semua sesi lama tidak berlaku lagi
             return self._json({"ok": True})
+        if u.path == "/api/credentials":
+            # Lihat kredensial (Explorer > Settings, bagian Key): butuh sesi
+            # login (dicek di atas) + password panel sekali lagi. Throttle:
+            # maks 5 percobaan gagal per 5 menit. Error generik, tanpa
+            # petunjuk. Nilai kredensial tidak pernah di-log.
+            now = time.time()
+            cred_failures[:] = [t for t in cred_failures if now - t < 300]
+            if len(cred_failures) >= 5:
+                return self._json({"error": "Terlalu banyak percobaan. Coba lagi nanti."}, 429)
+            pw = data.get("password") or ""
+            if not isinstance(pw, str):
+                pw = ""
+            if not check_password(pw):
+                cred_failures.append(time.time())
+                return self._json({"error": "Password salah."}, 401)
+            cred_failures.clear()
+            items = read_cred_txt()
+            if items is None:
+                return self._json({"error": "Kredensial tidak tersedia."}, 500)
+            return self._json({"credentials": items})
         if u.path.startswith("/api/chat/"):
             mid = unquote(u.path.split("/")[-1])
             text = (data.get("text") or "").strip()

@@ -990,3 +990,145 @@ Hal terbuka:
   (75 assert), HTTP (33 assert), dan E2E API + MQTT (19 assert).
 - Tidak ada perubahan perilaku lain: @mention, menu lampiran, polling,
   batas 25 MB, dan alur kirim media tidak berubah.
+
+## Sembunyikan scrollbar tampilan chat (3 Des 2026 ~08:30–08:36 WIB)
+
+Permintaan Wahyu dari screenshot: scrollbar di sisi kanan area chat dan kotak
+kecil berisi ▲▼ di kiri tombol kirim — keduanya mau di-hide.
+
+### Elemen yang ditemukan
+- Scrollbar area chat = `#log` (`flex:1;overflow:auto`) — scrollbar vertikal
+  panjang di sisi kanan area chat.
+- Kotak ▲▼ di baris input = scrollbar milik textarea `#inp` sendiri
+  (`resize:none;max-height:120px;overflow-y:auto`, auto-grow via `autoGrow()`
+  sampai 120px). Tidak ada karakter ▲/▼ dan tidak ada kontrol scroll terpisah
+  di PAGE (grep: 0 kemunculan); tidak ada aturan `::-webkit-scrollbar`
+  sebelumnya. Di Chrome Windows (scrollbar klasik) scrollbar textarea ini
+  tampil dengan tombol panah ▲▼ di ujungnya, persis di kanan textarea
+  (kiri tombol kirim).
+- Yang TIDAK disembunyikan (sengaja): `.expScreen` (Explorer — daftar file
+  panjang butuh indikator), `#side` (daftar Muse/grup), `#mentionBox`
+  (dropdown @). Tidak ada aturan blanket `*`.
+
+### Yang diubah (panel-mqtt.py, CSS saja — 3 baris)
+```css
+/* Sembunyikan scrollbar di tampilan chat (grup & 1:1): scroll tetap jalan
+   via wheel/touch/keyboard; tanpa indikator posisi. */
+#log,#inp{scrollbar-width:none;-ms-overflow-style:none}
+#log::-webkit-scrollbar,#inp::-webkit-scrollbar{display:none}
+```
+`scrollbar-width:none` = Firefox, `::-webkit-scrollbar{display:none}` =
+Chrome/Safari/Edge, `-ms-overflow-style:none` = Edge lama. `overflow:auto` /
+`overflow-y:auto` tetap ada — hanya tampilan scrollbar yang hilang, scroll
+tetap jalan. Tidak ada perubahan JS / perilaku scroll.
+
+### Bukti tes
+- Statis: `check-panel.py` SEMUA LOLOS (py_compile, node --check, HTML 0
+  error/0 tak tertutup, id kunci 1x — termasuk 8 cek baru: aturan
+  hide-scrollbar ada untuk #log,#inp; TIDAK ada untuk .expScreen/#side/
+  #mentionBox/blanket `*`; #log tetap `overflow:auto`, #inp tetap
+  `overflow-y:auto`).
+- JS state machine `test-hide-scrollbar.js` (kode asli PAGE, stub DOM):
+  **28/28 assert, 0 gagal** — CSS ada + cakupan benar; `isNearBottom`
+  (selisih 100 → true, 101 → false, mentok → true); `jumpToBottom`
+  (scrollTop = scrollHeight, newBelow=false, tombol sembunyi); `loadLog`
+  auto-scroll saat di dekat bawah; baca ke atas → scrollTop dipertahankan +
+  tombol "Pesan baru" muncul; `force` → scroll ke bawah; muat pertama →
+  scroll ke bawah; event scroll ke bawah → tombol hilang; `autoGrow` mentok
+  120px / ikut isi bila < 120px.
+- Regresi: `test-media-poll.js` 46/46, `test-attach-menu.js` 46/46,
+  `test-hold-mention.js` 75/75, `test-hold-mention.py` 47/47.
+- HTTP panel lokal `test-hide-scrollbar-http.py` (127.0.0.1:18099, DB/auth
+  tes): **18/18 assert, 0 gagal** — login + cookie sesi; halaman yang
+  disajikan berisi aturan hide-scrollbar #log,#inp dan TIDAK berisi aturan
+  untuk .expScreen/#side/#mentionBox/blanket `*`; id kunci tampilan chat ada.
+- E2E live `test-hide-scrollbar-e2e.py` (grup tes `grp-3c7e7771`, hanya
+  muse-a): **2/2 assert, 0 gagal** — pesan tes masuk inbox muse-a; worker
+  menjawab "ok" (tertangkap di topik grup).
+- Deploy: backup `/root/wguard-mqtt-backup-20261203-scrollbar/`; panel live
+  md5 `9144106dc12e9b5c8cff4977af3cdebe` = file repo; `wguard-mqtt-panel`
+  active; `/login` 200; halaman yang disajikan (login + GET /) terverifikasi
+  berisi aturan hide-scrollbar dan TIDAK berisi `expScreen::-webkit-scrollbar`.
+  Client Muse A tidak diubah (pid 40408, tetap terhubung).
+- Bersih-bersih: grup tes dihapus via API (200; grup/pesan/polls/folder 0,
+  tidak ada); file inbox tes dihapus. Grup live `grp-2c6bbe7c` TIDAK
+  disentuh: tetap held=1, 63 pesan, 0 polls. (Total pesan 181 → 182 selama
+  tes adalah chat 1:1 Wahyu sendiri ke muse-a/muse-e, id 220–223, bukan
+  dari tes.)
+
+### Catatan / efek samping yang perlu diketahui
+- Tanpa scrollbar, indikator posisi scroll hilang; navigasi mengandalkan
+  wheel/touch/keyboard + tombol "Pesan baru". Itu trade-off yang diminta
+  Wahyu.
+- Saat menulis `test-hide-scrollbar-http.py`, satu baris yang membaca header
+  Set-Cookie manual sempat rusak oleh redaksi otomatis — diganti dengan
+  CookieJar (opener urllib), tidak ada lagi pembacaan header cookie manual.
+
+Hal terbuka:
+- Tampilan tanpa scrollbar di layar Wahyu belum terverifikasi tanpa
+  browser/HP sungguhan; yang teruji struktur CSS, state machine (28 assert),
+  HTTP (18 assert), dan E2E alur pesan (2 assert).
+- Tidak ada perubahan perilaku lain: @mention, menu lampiran, polling, hold,
+  batas 25 MB, dan alur kirim media tidak berubah.
+
+## Bagian Key di Explorer > Settings (3 Des 2026 ~08:32–08:40 WIB)
+
+### Yang dibangun
+- Explorer > Settings kini punya bagian "Key" (ikon kunci SVG, di bawah
+  kontrol Hold): label "Key" + catatan "Kredensial global — sama untuk
+  semua grup". Terkunci secara default; kredensial TIDAK ada di HTML/DOM
+  sebelum dibuka.
+- Alur buka: tombol "Lihat kredensial" -> kolom password panel + tombol
+  "Buka" -> `POST /api/credentials` `{password}`. Password diperiksa
+  dengan `check_password` yang sama seperti login (PBKDF2, AUTH_FILE);
+  benar -> panel membaca `/root/wguard-mqtt-credentials.txt` saat itu
+  juga (parse "Label: nilai", baris tanpa ": " dilewati) dan mengembalikan
+  daftar label+nilai. Salah -> 401 "Password salah." (generik, tanpa
+  petunjuk). Throttle: maks 5 gagal per 5 menit -> 429.
+- Endpoint wajib sesi login panel (tanpa sesi -> 401). Kredensial tidak
+  pernah ditulis ke log/DB/repo.
+- Sesudah terbuka: daftar label + nilai (teks biasa) + tombol "Salin" per
+  baris (Clipboard API, fallback textarea+execCommand untuk HTTP) +
+  tombol "Sembunyikan" untuk mengunci lagi. Meninggalkan halaman Settings
+  (pindah menu / Kembali) mengunci otomatis. Refresh 5 detik tidak
+  mereset ketikan password (focus guard di renderExplorerCurrent).
+- File kredensial di Cloud D TIDAK dipindah/dihapus.
+
+### Bukti tes
+- Statis: `check-panel.py` SEMUA LOLOS (py_compile, node --check, HTML
+  0 error/0 tak tertutup, string Key/SVG_KEY/unlockKey/copyKeyVal/
+  /api/credentials ada; path file kredensial TIDAK ada di PAGE).
+- JS state machine `test-credentials.js`: **40/40 assert, 0 gagal** —
+  terkunci default (nilai tidak ada di DOM), kolom password, password
+  salah -> error + tetap tersembunyi, password benar -> tampil + 4 tombol
+  Salin + Sembunyikan, salin (fallback execCommand + label Disalin),
+  sembunyikan -> terkunci lagi, auto-relock saat pindah halaman,
+  focus guard refresh.
+- HTTP panel lokal `test-credentials-http.py` (127.0.0.1:18098, DB/auth/
+  file kredensial tes): **23/23 assert, 0 gagal** — unit read_cred_txt
+  (parse 4 baris, file hilang -> None); tanpa sesi -> 401; password
+  salah -> 401 + body tanpa nilai; password benar -> 200 + kredensial
+  cocok dengan file tes; PAGE default tanpa nilai/path file; throttle
+  5 gagal -> 429.
+- Regresi: `test-hold-mention.js` 75/75, `test-media-poll.js` 46/46,
+  `test-attach-menu.js` 46/46, `test-hide-scrollbar.js` 28/28,
+  `test-hold-mention.py` 47/47, `test-attach-menu-http.py` 42/42,
+  `test-hide-scrollbar-http.py` 18/18, `test-hold-mention-http.py` 33/33.
+- E2E live (API panel langsung, password dibaca transient dari file
+  kredensial, tidak pernah di-print): login 302 + cookie sesi; password
+  salah -> 401, nilai tidak bocor di body; password benar -> 200,
+  kredensial COCOK dengan file (4 entri); GET / 200, tombol
+  "Lihat kredensial" ada, nilai tidak bocor di PAGE.
+- Deploy: backup `/root/wguard-mqtt-backup-20261203-credentials/`; panel
+  live md5 `6ba7610cf0a4d0093a34d21ebbd4c3d2` = file repo (gabungan
+  scrollbar + Key); `wguard-mqtt-panel` active; `/login` 200; client
+  Muse A tidak diubah (pid 40408, tetap terhubung).
+
+Hal terbuka:
+- Rasa bagian Key + prompt password di layar Wahyu belum terverifikasi
+  tanpa browser/HP sungguhan; yang teruji struktur HTML, sintaks JS,
+  state machine (40 assert), HTTP (23 assert), dan E2E API (live).
+- Tidak ada auto-relock berbasis waktu (kredensial tetap tampil selama
+  halaman Settings dibuka sampai disembunyikan/ditinggalkan); tidak ada
+  perubahan perilaku lain: hold, @mention, menu lampiran, polling,
+  batas 25 MB, dan alur kirim media tidak berubah.
