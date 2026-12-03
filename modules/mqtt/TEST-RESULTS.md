@@ -1328,3 +1328,72 @@ Hal terbuka:
 - Fitur "daftar Muse dinamis dari panel-meta.json" (F/G) kini ADA di repo
   (hasil merge) — commit berikutnya harus menyertakannya, jangan sampai
   deploy dari repo HEAD lama menimpa live dan menghilangkan F/G.
+
+## Menu Account: Ubah password pindah ke modal Settings; Keluar berikon exit SVG (3 Des 2026 ~20:32 WIB)
+
+Permintaan Wahyu (3 Des 20:28 WIB): dropdown Account isinya tidak konsisten
+(Ubah password tombol polos tanpa ikon, Settings umItem + gear SVG, Keluar
+link polos tanpa ikon). Hold TIDAK diubah (Wahyu memastikan Hold TETAP di
+Explorer > Settings — toggle per grup yang dipilih).
+
+Perubahan (`modules/mqtt/panel/panel-mqtt.py`):
+- Dropdown Account kini hanya 2 item: Settings + Keluar. Tombol "Ubah
+  password" DIHAPUS dari dropdown.
+- "Ubah password" masuk ke modal Settings (`#settingsModal`, bareng Key):
+  header `keyHead` + ikon gembok SVG + catatan "bukan password MQTT" + baris
+  `setRow` ("Password panel" + tombol ghost "Ubah password").
+- Klik "Ubah password" di modal Settings memanggil `openPwFromSettings()`
+  (baru): tutup modal Settings dulu (sekalian kunci lagi Key / auto-relock)
+  baru buka modal ubah password (`openPwModal()`). Alur ubah password
+  (validasi + POST /api/change-password) TIDAK berubah.
+- "Keluar" kini tombol `umItem` (gaya sama dengan Settings) + ikon exit SVG
+  (Feather log-out: pintu + panah keluar), tetap navigasi ke `/logout`
+  (`location.href='/logout'`). Link `<a href="/logout">` polos dihapus.
+- Komentar header file diperbarui (dropdown kini Settings + Keluar; Ubah
+  password di modal Settings). Key, Hold, SSE, @mention, lampiran, polling,
+  batas 25 MB, media, scrollbar TIDAK berubah.
+
+Bukti tes:
+- JS state machine `test-account-menu.js` (baru): **30/30 assert lolos**.
+  Dropdown tanpa Ubah password (teks + openPwModal tidak ada), tepat 2 item
+  umItem, Keluar umItem + exit SVG + ke /logout, link lama hilang; modal
+  Settings berisi Key + Ubah password (openPwFromSettings, ikon gembok,
+  label "Password panel"); openPwFromSettings menutup modal Settings dan
+  membuka modal password (tidak bertumpuk); closeSettingsModal tetap
+  auto-relock Key (isi DOM dibersihkan); Hold di Explorer > Settings tetap
+  jalan (toggle per grup, label "Hold"/"Buka hold").
+- HTTP panel lokal `test-account-menu-http.py` (baru, DB/auth tes di
+  127.0.0.1:18099, password tes palsu): **38/38 assert lolos**. GET / 200 +
+  isi PAGE cocok (dropdown + modal + Hold); change-password tanpa sesi -> 401,
+  password salah -> 400, baru <8 karakter -> 400, konfirmasi beda -> 400,
+  benar -> 200 + ok:true + sesi lama dicabut (401) + login password lama
+  gagal + login password baru berhasil + sesi baru bisa buka Key; Key
+  (POST /api/credentials) tetap jalan (salah -> 401, benar -> 200 +
+  kredensial cocok). Password asli TIDAK disentuh (hanya instans tes).
+- E2E live `test-account-menu-e2e.py` (baru, dijalankan DI Cloud D supaya
+  password panel dibaca dari file kredensial lokal dan tidak transit;
+  TIDAK mengubah password asli — hanya uji validasi salah -> 400):
+  **30/30 assert lolos**. Login + cookie sesi; GET / live berisi dropdown
+  baru + modal Settings baru; change-password salah -> 400; Key salah -> 401,
+  benar -> 200 + kredensial; /api/muses dinamis berisi F, G, A; grup tes
+  `grp-94c74d07` (hanya muse-a) dibuat, diverifikasi, dihapus; grup live
+  `grp-2c6bbe7c` tidak disentuh (tetap held=1, 63 pesan; total grup 1).
+- Regresi sesudah perubahan: `test-credentials.js` 48/48,
+  `test-hold-mention.js` 75/75, `test-media-poll.js` 46/46,
+  `test-attach-menu.js` 46/46, `test-hide-scrollbar.js` 28/28,
+  `test-realtime.js` 47/47, `test-credentials-http.py` 30/30,
+  `test-hold-mention-http.py` 33/33, `test-realtime-http.py` 37/37,
+  `test-hold-mention.py` 47/47, `check-panel.py` "SEMUA CEK LOLOS".
+  `py_compile` OK, `node --check` (via tes JS) OK.
+- Deploy: backup live `/root/wguard-mqtt-backup-20261203-account-menu`
+  (md5 `6316f8faec7d5a93fc3152065d9cd6ec`, versi SSE sebelum deploy); file
+  deploy via `scp`; md5 live sesudah deploy
+  `bbb86f589b330f4c7ef9888fb58b6170` = file repo; `wguard-mqtt-panel`
+  active; `/login` 200; SSE tanpa sesi -> 401. Client Muse A tidak diubah
+  (tidak perlu restart — perubahan hanya panel; client pid 4879 hidup,
+  terhubung stabil, tanpa reconnect).
+
+Hal terbuka:
+- Rasa dropdown + modal Settings di layar Wahyu belum terverifikasi tanpa
+  browser/HP sungguhan; yang teruji struktur HTML, sintaks JS, state
+  machine (30 assert), HTTP (38 assert), dan E2E live (30 assert).
