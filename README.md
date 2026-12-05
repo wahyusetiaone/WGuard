@@ -8,6 +8,19 @@ Dibangun dan diuji di VPS Muse pertama (Cloud A): peer `10.200.200.4`,
 handshake jalan, panel WireGuard kebuka lewat terowongan, ADB ke HP tembus,
 SSH masuk lewat terowongan tembus (v1.2.0).
 
+> **v1.2.2 (5 Des 2026): install sshd dari cache .deb, tanpa apt.**
+> `apt-get update` lewat egress proxy bisa 4–13 menit, dan lock dpkg
+> sehabis ganti VM sering dipegang proses replay apt runtime — sshd jadi
+> lama hidup. v1.2.2 menyimpan `.deb` `openssh-server` +
+> `openssh-sftp-server` (~550 KB) di `$BASE/apt-cache/` (persisten di
+> home); `supervise.sh` kini install dari cache dulu pakai `dpkg -i`
+> (detik, tanpa jaringan), retry ~90 detik bila dpkg terkunci, baru
+> fallback ke apt bila cache kosong; cache diisi ulang dari
+> `/var/cache/apt/archives` sehabis install apt yang sukses, dan
+> `install.sh` ikut men-seed cache saat install. Binary `wgtcp` tidak
+> berubah dari v1.2.0/v1.2.1 (`main.go` sama), jadi asset rilis v1.2.2
+> adalah binary yang sama.
+
 > **v1.2.1 (1 Des 2026): sshd otomatis + kunci SSH auto-insert.**
 > `install.sh` dan `supervise.sh` kini memastikan sshd ada dan jalan:
 > install `openssh-server` bila paket hilang (VM baru), perbaiki
@@ -272,6 +285,16 @@ lama tidak pernah mengecek sshd. v1.2.1 menutup bolong itu.
 Semua langkah sshd bersifat best-effort: gagal di satu langkah tidak
 menggagalkan install maupun supervisi `wgtcp`, hanya dicatat (install:
 warning ke stderr; supervise: baris log di `logs/supervise.log`).
+
+**v1.2.2 — cache .deb (5 Des 2026):** langkah install di atas kini coba
+cache dulu: bila `$BASE/apt-cache/` berisi `.deb` `openssh-server` dan
+`openssh-sftp-server`, install pakai `dpkg -i` (tanpa `apt-get update`,
+tanpa jaringan — detik, bukan menit). Bila `dpkg` terkunci proses lain
+(replay apt runtime sehabis ganti VM), dicoba ulang sampai ~90 detik;
+bila cache kosong atau install gagal, fallback ke apt seperti biasa.
+Cache diisi ulang otomatis dari `/var/cache/apt/archives` sehabis
+install apt yang sukses, dan `install.sh` men-seed cache saat install
+pertama.
 
 Catatan: kunci yang dimasukkan adalah kunci **publik** — aman dibagikan,
 dan sumbernya (`github.com/<user>.keys`) memang halaman publik GitHub.

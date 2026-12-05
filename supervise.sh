@@ -111,14 +111,43 @@ ensure_sshd() {
     #    (fresh VM: /etc and /root are gone, the package with them).
     if ! command -v sshd >/dev/null 2>&1; then
         log "sshd binary missing, installing openssh-server"
-        $SUDO_SSH apt-get update -qq >/dev/null 2>&1 || true
-        if $SUDO_SSH apt-get install -y openssh-server >/dev/null 2>&1; then
-            $SUDO_SSH systemctl enable --now ssh 2>/dev/null || $SUDO_SSH service ssh start 2>/dev/null || true
-            log "openssh-server installed, sshd started"
-        else
-            log "openssh-server install FAILED"
-            return 0
+        # Cache dulu (tanpa apt, tanpa jaringan): .deb di $BASE/apt-cache
+        # (persisten di home, diisi dari /var/cache/apt/archives sehabis
+        # install apt yang sukses). apt update lewat egress proxy bisa
+        # 4-13 menit — itu yang bikin sshd lama hidup sehabis ganti VM.
+        local cache_dir="$BASE/apt-cache"
+        local cached=0
+        if [ -f "$cache_dir"/openssh-sftp-server_*.deb ] && [ -f "$cache_dir"/openssh-server_*.deb ]; then
+            # dpkg bisa terkunci proses lain (replay apt runtime sehabis
+            # ganti VM) — coba ulang sampai ~90 detik sebelum menyerah ke apt.
+            local tries=0
+            while [ "$tries" -lt 18 ]; do
+                if $SUDO_SSH dpkg -i "$cache_dir"/openssh-sftp-server_*.deb "$cache_dir"/openssh-server_*.deb >/dev/null 2>&1; then
+                    cached=1
+                    log "openssh-server installed from cache (dpkg, tanpa apt)"
+                    break
+                fi
+                tries=$((tries + 1))
+                sleep 5
+            done
+            [ "$cached" -eq 0 ] && log "install dari cache gagal, fallback ke apt"
         fi
+        if [ "$cached" -eq 0 ]; then
+            $SUDO_SSH apt-get update -qq >/dev/null 2>&1 || true
+            if $SUDO_SSH apt-get install -y openssh-server >/dev/null 2>&1; then
+                log "openssh-server installed via apt"
+            else
+                log "openssh-server install FAILED"
+                return 0
+            fi
+        fi
+        # Isi ulang cache dari /var/cache (supaya replacement berikutnya
+        # juga bisa pakai cache, walau apt sempat jalan).
+        for d in /var/cache/apt/archives/openssh-server_*.deb /var/cache/apt/archives/openssh-sftp-server_*.deb; do
+            [ -f "$d" ] && cp "$d" "$cache_dir"/ 2>/dev/null || true
+        done
+        $SUDO_SSH systemctl enable --now ssh 2>/dev/null || $SUDO_SSH service ssh start 2>/dev/null || true
+        log "openssh-server installed, sshd started"
     fi
     # 2) service: start if not active.
     if command -v systemctl >/dev/null 2>&1; then

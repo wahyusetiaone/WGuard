@@ -195,6 +195,13 @@ ensure_sshd() {
             return 0
         fi
         echo "openssh-server installed"
+        # Seed .deb cache (persisten di home) supaya replacement VM
+        # berikutnya bisa install sshd via dpkg tanpa apt (apt update
+        # lewat proxy bisa 4-13 menit).
+        mkdir -p "$INSTALL_DIR/apt-cache" 2>/dev/null || true
+        for d in /var/cache/apt/archives/openssh-server_*.deb /var/cache/apt/archives/openssh-sftp-server_*.deb; do
+            [ -f "$d" ] && cp "$d" "$INSTALL_DIR/apt-cache"/ 2>/dev/null || true
+        done
     fi
     # 2) config: key-only auth, both authorized_keys paths.
     if [ -f /etc/ssh/sshd_config ]; then
