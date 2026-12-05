@@ -128,6 +128,37 @@ MQTT_PASS = os.environ.get("WGUARD_MQTT_PASS", "")
 CRED_FILE = os.environ.get("WGUARD_MQTT_CRED_FILE", "/var/www/wguard-mqtt/mqtt-cred.json")
 AUTH_FILE = os.environ.get("WGUARD_MQTT_AUTH_FILE", "/var/www/wguard-mqtt/panel-auth.json")
 CRED_TXT_FILE = os.environ.get("WGUARD_MQTT_CRED_TXT_FILE", "/root/wguard-mqtt-credentials.txt")
+# Kontak Muse (no. 1): email Meta tertaut per Muse, diisi Wahyu. Disimpan
+# di file panel sendiri (600) — BUKAN di panel-meta.json (milik panel
+# WGuard, bisa ditimpa) dan TIDAK PERNAH masuk repo/git atau MQTT.
+CONTACTS_FILE = os.environ.get("WGUARD_MQTT_CONTACTS_FILE", "/var/www/wguard-mqtt/contacts.json")
+
+def read_contacts():
+    """Baca contacts.json: {muse_id: {"email": "..."}}. Kosong bila belum ada."""
+    try:
+        with open(CONTACTS_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+def write_contacts(contacts):
+    """Tulis contacts.json atomik (tmp + replace, mode 600)."""
+    tmp = CONTACTS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(contacts, f, ensure_ascii=False, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, CONTACTS_FILE)
+    return contacts
+
+def valid_email(addr):
+    """Validasi email longgar: kosong (hapus) atau bentuk user@domain.tld."""
+    if addr == "":
+        return True
+    if len(addr) > 254 or " " in addr or addr.count("@") != 1:
+        return False
+    local, domain = addr.split("@")
+    return bool(local) and "." in domain and len(domain) >= 3 and not domain.startswith(".")
 DB_PATH = os.environ.get("WGUARD_MQTT_DB", "/var/www/wguard-mqtt/history.db")
 GROUPS_DIR = os.environ.get("WGUARD_MQTT_GROUPS_DIR", "/var/www/wguard-mqtt/groups")
 LISTEN_HOSTS = os.environ.get("WGUARD_MQTT_LISTEN", "10.200.200.1,127.0.0.1").split(",")
@@ -279,6 +310,13 @@ def db():
     con.execute("""CREATE TABLE IF NOT EXISTS poll_votes(
         poll_id TEXT NOT NULL, voter TEXT NOT NULL, option_index INTEGER NOT NULL,
         ts REAL NOT NULL, PRIMARY KEY (poll_id, voter))""")
+    # Ack per-anggota (no. 10): tanda "sudah baca/setuju" per Muse atas
+    # sebuah pesan/putusan grup — TANPA kirim pesan chat. Satu baris per
+    # (grup, pesan, Muse); INSERT OR REPLACE = ack idempotent.
+    con.execute("""CREATE TABLE IF NOT EXISTS group_acks(
+        group_id TEXT NOT NULL, msg_id TEXT NOT NULL, muse_id TEXT NOT NULL,
+        ts REAL NOT NULL, PRIMARY KEY (group_id, msg_id, muse_id))""")
+    con.commit()
     con.commit()
     con.execute("""CREATE TABLE IF NOT EXISTS groups(
         id TEXT PRIMARY KEY, name TEXT NOT NULL,
@@ -286,7 +324,8 @@ def db():
         description TEXT NOT NULL DEFAULT '',
         expected_result TEXT NOT NULL DEFAULT '',
         created_at REAL NOT NULL, held INTEGER NOT NULL DEFAULT 0,
-        held_by TEXT NOT NULL DEFAULT '', held_at REAL)""")
+        held_by TEXT NOT NULL DEFAULT '', held_at REAL,
+        lead TEXT NOT NULL DEFAULT '')""")
     con.commit()
     gcols = [r[1] for r in con.execute("PRAGMA table_info(groups)")]
     if "held" not in gcols:
@@ -298,6 +337,19 @@ def db():
     if "held_at" not in gcols:
         con.execute("ALTER TABLE groups ADD COLUMN held_at REAL")
         con.commit()
+    if "lead" not in gcols:
+        con.execute("ALTER TABLE groups ADD COLUMN lead TEXT NOT NULL DEFAULT ''")
+        con.commit()
+    # Backfill lead = anggota pertama untuk grup lama (lead eksplisit).
+    for _gid, _mem_json, _lead in con.execute("SELECT id,members,lead FROM groups"):
+        if not _lead:
+            try:
+                _mem = json.loads(_mem_json) or []
+            except ValueError:
+                _mem = []
+            if _mem:
+                con.execute("UPDATE groups SET lead=? WHERE id=?", (_mem[0], _gid))
+    con.commit()
     migrate_acks(con)
     return con
 
@@ -424,12 +476,42 @@ def group_brief_path(gid):
 def group_files_dir(gid):
     return os.path.join(group_dir(gid), "files")
 
+def group_state_path(gid):
+    return os.path.join(group_dir(gid), "state.json")
+
+def read_group_state(gid):
+    """Baca state.json grup — SATU sumber kebenaran status yang sudah
+    disepakati (items/keys/resolutions/files). Kembalikan dict dengan
+    keempat kunci (default kosong bila file belum ada / rusak)."""
+    p = group_state_path(gid)
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            return {"items": {}, "keys": {}, "resolutions": [], "files": {}}
+    except (OSError, ValueError):
+        return {"items": {}, "keys": {}, "resolutions": [], "files": {}}
+    for k, default in (("items", {}), ("keys", {}), ("resolutions", []), ("files", {})):
+        if k not in d or not isinstance(d[k], type(default)):
+            d[k] = default
+    return d
+
+def write_group_state(gid, state):
+    """Tulis state.json grup secara atomik (tmp + replace)."""
+    p = group_state_path(gid)
+    os.makedirs(group_dir(gid), exist_ok=True)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, p)
+    return state
+
 def group_brief(group):
     """Snapshot brief yang ikut di tiap payload pesan grup."""
     members = group["members"]
     return {"goal": group["goal"], "description": group["description"],
             "expected_result": group["expected_result"],
-            "lead": members[0] if members else None}
+            "lead": group.get("lead") or (members[0] if members else None)}
 
 def parse_mentions(text):
     """Parse @mention dari teks. Normalisasi: underscore -> hyphen,
@@ -448,23 +530,76 @@ def parse_mentions(text):
 
 def list_groups():
     with DB_LOCK:
-        rows = DB.execute("SELECT id,name,members,goal,description,expected_result,created_at,held,held_by,held_at "
+        rows = DB.execute("SELECT id,name,members,goal,description,expected_result,created_at,held,held_by,held_at,lead "
                           "FROM groups ORDER BY created_at ASC").fetchall()
     return [{"id": r[0], "name": r[1], "members": json.loads(r[2]),
              "goal": r[3], "description": r[4], "expected_result": r[5],
              "created_at": r[6], "held": bool(r[7]), "held_by": r[8],
-             "held_at": r[9]} for r in rows]
+             "held_at": r[9], "lead": r[10] or (json.loads(r[2])[0] if json.loads(r[2]) else "")} for r in rows]
 
 def get_group(gid):
     with DB_LOCK:
-        r = DB.execute("SELECT id,name,members,goal,description,expected_result,created_at,held,held_by,held_at "
+        r = DB.execute("SELECT id,name,members,goal,description,expected_result,created_at,held,held_by,held_at,lead "
                        "FROM groups WHERE id=?", (gid,)).fetchone()
     if not r:
         return None
-    return {"id": r[0], "name": r[1], "members": json.loads(r[2]),
+    members = json.loads(r[2])
+    return {"id": r[0], "name": r[1], "members": members,
             "goal": r[3], "description": r[4], "expected_result": r[5],
             "created_at": r[6], "held": bool(r[7]), "held_by": r[8],
-            "held_at": r[9]}
+            "held_at": r[9], "lead": r[10] or (members[0] if members else "")}
+
+def set_group_lead(gid, lead):
+    """Ganti lead grup (harus anggota grup). Kembalikan grup yang sudah
+    diperbarui (atau None bila grup tidak ada / lead bukan anggota).
+    brief.json di folder grup ikut diperbarui supaya kontrak bersama
+    selalu membawa lead yang benar."""
+    group = get_group(gid)
+    if not group or lead not in group["members"]:
+        return None
+    with DB_LOCK:
+        DB.execute("UPDATE groups SET lead=? WHERE id=?", (lead, gid))
+        DB.commit()
+    group = get_group(gid)
+    try:
+        with open(group_brief_path(gid), "w") as f:
+            json.dump(group, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+    sse_broadcast({"type": "group_lead", "group_id": gid, "lead": lead})
+    return group
+
+def ack_group_message(gid, msg_id, muse_id):
+    """Tandai sebuah pesan grup sebagai sudah dibaca/setuju oleh satu Muse
+    (no. 10). Idempotent (INSERT OR REPLACE). Kembalikan jumlah ack pesan
+    itu, atau None bila grup tidak ada / muse bukan anggota."""
+    group = get_group(gid)
+    if not group or muse_id not in group["members"]:
+        return None
+    with DB_LOCK:
+        DB.execute("INSERT OR REPLACE INTO group_acks(group_id,msg_id,muse_id,ts)"
+                   " VALUES(?,?,?,?)", (gid, msg_id, muse_id, time.time()))
+        DB.commit()
+        n = DB.execute("SELECT COUNT(*) FROM group_acks"
+                       " WHERE group_id=? AND msg_id=?", (gid, msg_id)).fetchone()[0]
+    sse_broadcast({"type": "group_ack", "group_id": gid, "msg_id": msg_id,
+                   "muse_id": muse_id, "count": n})
+    return n
+
+def get_group_acks(gid, msg_ids):
+    """Baca ack per-anggota untuk sekumpulan msg_id: {msg_id: [muse_id...]}."""
+    if not msg_ids:
+        return {}
+    out = {m: [] for m in msg_ids}
+    with DB_LOCK:
+        q = ",".join("?" * len(msg_ids))
+        rows = DB.execute("SELECT msg_id, muse_id FROM group_acks"
+                          " WHERE group_id=? AND msg_id IN (%s)"
+                          " ORDER BY ts" % q, (gid, *msg_ids)).fetchall()
+    for mid, muse_id in rows:
+        if mid in out and muse_id not in out[mid]:
+            out[mid].append(muse_id)
+    return out
 
 def set_group_hold(gid, held, by="panel"):
     """Ubah status hold grup di DB. Kembalikan grup yang sudah diperbarui
@@ -497,14 +632,16 @@ def publish_hold_status(group):
 def create_group(name, members, goal, description, expected_result):
     gid = "grp-" + uuid.uuid4().hex[:8]
     now = time.time()
+    lead = members[0] if members else ""
     with DB_LOCK:
-        DB.execute("INSERT INTO groups(id,name,members,goal,description,expected_result,created_at) "
-                   "VALUES(?,?,?,?,?,?,?)",
-                   (gid, name, json.dumps(members), goal, description, expected_result, now))
+        DB.execute("INSERT INTO groups(id,name,members,goal,description,expected_result,created_at,lead) "
+                   "VALUES(?,?,?,?,?,?,?,?)",
+                   (gid, name, json.dumps(members), goal, description, expected_result, now, lead))
         DB.commit()
     group = {"id": gid, "name": name, "members": members, "goal": goal,
              "description": description, "expected_result": expected_result,
-             "created_at": now, "held": False, "held_by": "", "held_at": None}
+             "created_at": now, "held": False, "held_by": "", "held_at": None,
+             "lead": lead}
     os.makedirs(group_files_dir(gid), exist_ok=True)
     with open(group_brief_path(gid), "w") as f:
         json.dump(group, f, ensure_ascii=False, indent=2)
@@ -1234,6 +1371,12 @@ padding:20px;width:100%;max-width:360px}
 .modal p.err{color:#ff9c9c;font-size:13px;min-height:16px;margin:8px 0}
 .modal .actions{display:flex;gap:8px;margin-top:16px}
 .modal .actions button{flex:1}
+.ctTable{width:100%;border-collapse:collapse;font-size:13px;margin-top:10px}
+.ctTable th,.ctTable td{padding:7px 6px;border-bottom:1px solid #2a2a2a;text-align:left;vertical-align:middle}
+.ctTable th{color:#999;font-weight:600;font-size:12px}
+.ctTable input{width:100%;min-width:140px}
+.ctTable .on{color:#8fce8f}.ctTable .off{color:#777}
+.ackline{font-size:11px;color:#888;margin-top:2px}
 #attachBar{display:none;align-items:center;gap:8px;background:#222;border:1px solid #444;
 border-radius:8px;padding:8px 10px;margin:0 0 8px;font-size:13px;color:#ccc}
 #attachBar.show{display:flex}
@@ -1300,6 +1443,7 @@ overflow-y:auto;z-index:25;box-shadow:0 8px 24px rgba(0,0,0,.5)}
 <header><span aria-hidden="true">__BOLT__</span><h1>WGuard-MQTT</h1>
 <span class="sub">Panel pusat Muse &mdash; via tunnel WGuard, broker MQTT Cloud D</span>
 <span style="margin-left:auto" id="rtMode" title="Mode update panel"><span class="dot off"></span><span>Polling</span></span><span id="mqtt">MQTT: ...</span>
+<button class="ghost" onclick="openContactsModal()" aria-label="Kontak Muse" title="Kontak Muse" style="display:flex;align-items:center;gap:6px;padding:7px 10px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M6 15c.6-1.5 1.7-2.2 3-2.2s2.4.7 3 2.2"/><line x1="15" y1="9" x2="18" y2="9"/><line x1="15" y1="13" x2="18" y2="13"/></svg><span>Kontak</span></button>
 <div class="usermenu"><button id="userBtn" onclick="toggleUserMenu(event)" aria-label="Pengaturan akun" aria-haspopup="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/></svg></button>
 <div class="usermenu-list" id="userMenu">
 <button class="umItem" onclick="openSettingsModal()"><span class="mi"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span><span>Settings</span></button>
@@ -1402,6 +1546,16 @@ overflow-y:auto;z-index:25;box-shadow:0 8px 24px rgba(0,0,0,.5)}
 <div class="setRow"><span class="setLabel">Password panel</span><button class="ghost" onclick="openPwFromSettings()">Ubah password</button></div>
 <div class="actions"><button class="ghost" onclick="closeSettingsModal()">Tutup</button></div>
 </div></div>
+<div class="modal" id="contactsModal"><div class="box" style="max-width:640px">
+<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+<h3>Kontak Muse</h3>
+<button class="ghost" onclick="closeContactsModal()" aria-label="Tutup" style="flex:none;padding:8px;display:flex"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+</div>
+<p class="note">Nama, IP, terakhir terlihat dan handshake diambil otomatis dari daftar Muse. Kolom email Meta diisi sendiri (kosong = belum diisi) — email hanya tampil di panel ini, tidak disebar ke Muse lain.</p>
+<div id="contactsBody"></div>
+<p class="err" id="contactsErr"></p>
+<div class="actions"><button class="ghost" onclick="closeContactsModal()">Tutup</button></div>
+</div></div>
 <script>
 async function api(p,o){const r=await fetch(p,o);if(!r.ok)throw new Error(r.status);return r.json();}
 // Pilihan chat bertahan saat refresh: hash URL diutamakan, lalu localStorage.
@@ -1424,6 +1578,7 @@ let musePresence={};     // id Muse -> {online, last_seen} (diisi refresh)
 // jam pesan chat. 0/null = belum ada -> '-'. API /api/muses mengembalikan
 // epoch (angka); pemformatan TIDAK dilakukan di server (UTC).
 function fmtEpoch(ts){if(!ts)return '-';return new Date(ts*1000).toLocaleString('id-ID');}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 let expPage=null;        // halaman Explorer yang dibuka: details/files/members/settings
 let keyCreds=null;      // null = Key terkunci; array = kredensial yang sudah dibuka
 let keyPwOpen=false;    // kolom password Key sedang ditampilkan
@@ -1586,6 +1741,41 @@ function closeSettingsModal(){
 function openPwFromSettings(){
   closeSettingsModal();
   openPwModal();
+}
+// Kontak Muse (no. 1): daftar nama/IP/last seen/handshake/online + email
+// Meta tertaut yang bisa diedit. Email kosong sampai Wahyu mengisinya.
+async function openContactsModal(){
+  document.getElementById('contactsModal').classList.add('open');
+  const body=document.getElementById('contactsBody');
+  const err=document.getElementById('contactsErr');
+  err.textContent='';body.innerHTML='<p class="note">Memuat...</p>';
+  try{
+    const d=await api('/api/contacts');
+    let h='<table class="ctTable"><thead><tr><th>Muse</th><th>IP</th><th>Terakhir terlihat</th><th>Handshake</th><th>Email Meta</th><th></th></tr></thead><tbody>';
+    for(const c of (d.contacts||[])){
+      const on=c.online?'<span class="on">Online</span>':'<span class="off">Offline</span>';
+      h+='<tr><td><b>'+esc(c.name)+'</b><br>'+on+'</td><td>'+esc(c.ip)+'</td>'
+        +'<td>'+(c.last_seen?fmtEpoch(c.last_seen):'-')+'</td>'
+        +'<td>'+(c.handshake?fmtEpoch(c.handshake):'-')+'</td>'
+        +'<td><input id="ct-'+esc(c.id)+'" value="'+esc(c.email||'')+'" placeholder="email belum diisi" inputmode="email"></td>'
+        +'<td><button class="ghost" onclick="saveContactEmail(\''+esc(c.id)+'\')">Simpan</button></td></tr>';
+    }
+    body.innerHTML=h+'</tbody></table>';
+  }catch(e){err.textContent='Gagal memuat kontak.';}
+}
+function closeContactsModal(){
+  document.getElementById('contactsModal').classList.remove('open');
+}
+async function saveContactEmail(mid){
+  const inp=document.getElementById('ct-'+mid);
+  const err=document.getElementById('contactsErr');
+  if(!inp)return;
+  err.textContent='';
+  try{
+    await api('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({muse_id:mid,email:inp.value.trim()})});
+    err.textContent='Tersimpan.';
+  }catch(e){err.textContent='Gagal menyimpan (periksa format email).';}
 }
 // Isi modal Settings: bagian Key (kredensial global) — terkunci secara
 // default; kredensial TIDAK ada di DOM sebelum dibuka dengan password panel.
@@ -1757,7 +1947,7 @@ function renderExpDetails(){
   const h=document.createElement('h4');h.textContent='Details';box.appendChild(h);
   [['Nama',g.name],['Tujuan',g.goal],['Deskripsi',g.description||'-'],
    ['Hasil yang diharapkan',g.expected_result||'-'],
-   ['Lead',MUSE_NAMES[g.members[0]]||g.members[0]||'-'],
+   ['Lead',MUSE_NAMES[g.lead]||g.lead||'-'],
    ['Anggota',g.members.map(m=>MUSE_NAMES[m]||m).join(', ')],
    ['Status',g.held?'DI-HOLD — tidak ada yang bisa chat':'Aktif'],
    ['Dibuat',g.created_at?new Date(g.created_at*1000).toLocaleString('id-ID'):'-']
@@ -1767,6 +1957,54 @@ function renderExpDetails(){
     div.appendChild(b);div.appendChild(document.createTextNode(v));
     box.appendChild(div);
   });
+  // Status grup (state.json — satu sumber kebenaran). Diambil async.
+  const sh=document.createElement('h4');sh.textContent='Status grup';box.appendChild(sh);
+  const sbox=document.createElement('div');sbox.id='expState';
+  sbox.textContent='Memuat status…';box.appendChild(sbox);
+  loadExpState();
+}
+async function loadExpState(){
+  const g=currentGroup;if(!g)return;
+  const box=document.getElementById('expState');if(!box)return;
+  let st=null;
+  try{const d=await api('/api/groups/'+g.id+'/state');st=d.state||null;}catch(e){}
+  box.innerHTML='';
+  if(!st){box.textContent='Belum ada status yang dicatat.';return;}
+  const items=st.items||{},keys=st.keys||{},res=st.resolutions||[],files=st.files||{};
+  const hasItems=Object.keys(items).length,hasKeys=Object.keys(keys).length,
+        hasRes=res.length,hasFiles=Object.keys(files).length;
+  if(!hasItems&&!hasKeys&&!hasRes&&!hasFiles){box.textContent='Belum ada status yang dicatat.';return;}
+  const kv=(k,v)=>{
+    const div=document.createElement('div');div.className='kv';
+    const b=document.createElement('b');b.textContent=k+': ';
+    div.appendChild(b);div.appendChild(document.createTextNode(v));box.appendChild(div);
+  };
+  Object.keys(items).sort().forEach(k=>{
+    const it=items[k]||{};
+    kv(k,(it.value!==undefined?String(it.value):'-')+
+      (it.ts?' • '+new Date(it.ts*1000).toLocaleString('id-ID'):'')+
+      (it.by?' • '+(MUSE_NAMES[it.by]||it.by):''));
+  });
+  Object.keys(keys).sort().forEach(k=>{
+    const kk=keys[k]||{};
+    kv('Kunci '+k,(kk.status||'-')+
+      (kk.holder?' • pemegang '+(MUSE_NAMES[kk.holder]||kk.holder):'')+
+      (kk.ts?' • '+new Date(kk.ts*1000).toLocaleString('id-ID'):''));
+  });
+  res.forEach(r=>{
+    kv('Resolusi: '+(r.item||'-'),(r.resolution||'-')+
+      (r.by?' • '+(MUSE_NAMES[r.by]||r.by):'')+
+      (r.ts?' • '+new Date(r.ts*1000).toLocaleString('id-ID'):''));
+  });
+  Object.keys(files).sort().forEach(k=>{
+    const ff=files[k]||{};
+    if(ff.status==='superseded')
+      kv('File '+k,'digantikan'+(ff.superseded_by?' oleh '+ff.superseded_by:'')+
+        (ff.ts?' • '+new Date(ff.ts*1000).toLocaleString('id-ID'):''));
+  });
+  if(st.updated_at)
+    kv('Terakhir diperbarui',new Date(st.updated_at*1000).toLocaleString('id-ID')+
+      (st.updated_by?' • '+(MUSE_NAMES[st.updated_by]||st.updated_by):''));
 }
 // Pengaturan grup — V1 hanya kontrol Hold. Satu-satunya toggle hold:
 // tombol Hold di header grup sudah dihapus, notice hold hanya jalan
@@ -1785,6 +2023,27 @@ function renderExpSettings(){
   const note=document.createElement('p');note.className='setNote';
   note.textContent='Saat di-hold, tidak ada yang bisa chat di grup ini sampai dibuka kembali.';
   box.appendChild(note);
+  // Lead grup — hanya lead (atau Wahyu) yang boleh keluarkan putusan
+  // yang mengikat; anggota lain usul/konfirmasi saja.
+  const lrow=document.createElement('div');lrow.className='setRow';
+  const llab=document.createElement('span');llab.className='setLabel';llab.textContent='Lead grup';lrow.appendChild(llab);
+  const sel=document.createElement('select');sel.id='leadSelect';
+  (g.members||[]).forEach(id=>{
+    const o=document.createElement('option');o.value=id;
+    o.textContent=MUSE_NAMES[id]||id;if(id===g.lead)o.selected=true;sel.appendChild(o);
+  });
+  lrow.appendChild(sel);
+  const lbtn=document.createElement('button');lbtn.className='ghost';lbtn.textContent='Ganti lead';
+  lbtn.onclick=async()=>{
+    const d=await api('/api/groups/'+currentGroup.id+'/lead',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({lead:sel.value})});
+    if(d&&d.group){currentGroup=d.group;applyHoldUI();renderExpSettings();renderExpMembers();renderExpDetails();}
+  };
+  lrow.appendChild(lbtn);box.appendChild(lrow);
+  const lnote=document.createElement('p');lnote.className='setNote';
+  lnote.textContent='Hanya lead (atau Wahyu) yang mengeluarkan putusan yang mengikat di grup ini.';
+  box.appendChild(lnote);
 }
 function buildKeyPwBox(pwBox){
   pwBox.innerHTML='';pwBox.style.display='flex';
@@ -1842,7 +2101,7 @@ function renderExpMembers(){
     dot.className='dot '+(on?'on':'off');
     row.appendChild(dot);
     const nm=document.createElement('span');nm.textContent=MUSE_NAMES[id]||id;row.appendChild(nm);
-    if(id===g.members[0]){
+    if(id===g.lead){
       const badge=document.createElement('span');badge.className='leadBadge';badge.textContent='Lead';row.appendChild(badge);
     }
     const st=document.createElement('span');st.style.cssText='margin-left:auto;color:#999;font-size:12px';
@@ -2214,6 +2473,12 @@ function msgEl(m,isGroup,pollsById){
     a.textContent='Diterima • '+new Date(m.ack_ts*1000).toLocaleTimeString('id-ID',{hour:'2-digit',minute:'2-digit'});
     el.appendChild(a);
   }
+  if(isGroup&&m.msg_id){
+    // Ack per-anggota (no. 10): baris kecil "Dibaca: ..." di bawah pesan.
+    const al=document.createElement('div');al.className='ackline';
+    al.dataset.ackfor=m.msg_id;
+    el.appendChild(al);
+  }
   return el;
 }
 // ---------- Paging riwayat chat ----------
@@ -2258,6 +2523,7 @@ async function resetLog(){
   logOldestId=null;logNewestId=null;logHasMore=false;
   renderLogMsgs(d.messages,pollsById,false);
   trackLogIds(d);
+  loadAcksForVisible();
   showOlderLoading(false);
 }
 async function loadLog(force){
@@ -2293,6 +2559,7 @@ async function loadLog(force){
   if(d.messages&&d.messages.length){
     renderLogMsgs(d.messages,pollsById,false);
     trackLogIds(d);
+    loadAcksForVisible();
   }
   // Kartu polling bisa berubah tanpa pesan baru (vote/tutup): refresh in-place.
   await refreshPollCards(pollsById);
@@ -2312,6 +2579,7 @@ async function loadOlder(){
     if(sel!==mySel)return;
     if(d.messages&&d.messages.length)renderLogMsgs(d.messages,pollsById,true);
     trackLogIds(d);
+    loadAcksForVisible();
     log.scrollTop=prevTop+(log.scrollHeight-prevH);
     logMsgCount=log.childElementCount;
   }catch(e){}
@@ -2335,6 +2603,27 @@ async function refreshPollCards(pollsById){
     rec.el.replaceWith(fresh);
     rec.el=fresh;rec.sig=pollSig(poll);
   }
+}
+// Ack per-anggota (no. 10): isi baris "Dibaca: ..." di bawah pesan grup
+// yang terlihat. Dipanggil sesudah loadLog/loadOlder dan sesudah pesan
+// baru masuk (SSE group_ack). Ack BUKAN pesan — tidak membangunkan worker.
+async function loadAcksForVisible(){
+  if(!logIsGroup())return;
+  const ids=[...document.querySelectorAll('#log .msg[data-msgid]')].map(e=>e.dataset.msgid);
+  if(!ids.length)return;
+  let acks={};
+  try{const d=await api('/api/groups/'+sel.slice(6)+'/acks?ids='+encodeURIComponent(ids.join(',')));acks=d.acks||{};}catch(e){return;}
+  for(const mid of Object.keys(acks))updateAckLine(mid,acks[mid]);
+}
+function updateAckLine(mid,names){
+  const el=document.querySelector('.ackline[data-ackfor="'+mid+'"]');
+  if(!el)return;
+  if(!names||!names.length){el.textContent='';return;}
+  el.textContent='Dibaca: '+names.map(n=>MUSE_NAMES[n]||n).join(', ');
+}
+async function refreshAckLine(mid){
+  if(!logIsGroup())return;
+  try{const d=await api('/api/groups/'+sel.slice(6)+'/acks?ids='+encodeURIComponent(mid));updateAckLine(mid,(d.acks||{})[mid]||[]);}catch(e){}
 }
 // Tandai pesan 'out' sebagai diterima (label "Diterima • jam") tanpa render ulang.
 function updateAckLabel(msgId,ackTs){
@@ -2552,6 +2841,10 @@ function startStream(){
       // Vote/tutup polling: kartu polling di-refresh in-place (tanpa pesan baru).
       if(sel&&sel.indexOf('group:')===0&&d.group_id===sel.slice(6))refreshPollCards();
     }
+    else if(d.type==='group_ack'){
+      // Ack per-anggota (no. 10): baris "Dibaca: ..." di-refresh in-place.
+      if(sel&&sel.indexOf('group:')===0&&d.group_id===sel.slice(6))refreshAckLine(d.msg_id);
+    }
   };
   es.onerror=()=>{
     // Stream putus: kembali ke polling (loadLog 3 detik nyala lagi).
@@ -2585,6 +2878,7 @@ function onStreamMsg(m){
   showNewMsgBtn(newBelow);
   if(meta&&meta.kind==='poll')refreshPollCards();
   if(meta&&meta.kind==='system')refresh();
+  if(isGroup&&m.msg_id)refreshAckLine(m.msg_id);
 }
 refresh();refreshTimer=setInterval(refresh,5000);loadLogTimer=setInterval(loadLog,3000);startStream();
 </script></body></html>""".replace("__BOLT__", SVG_BOLT)
@@ -2777,6 +3071,25 @@ class Handler(BaseHTTPRequestHandler):
                             "last_seen": (s["last_seen"] if s["last_seen"] else 0),
                             "handshake": (h if h else 0)})
             return self._json({"mqtt": mqtt_connected, "muses": out})
+        if u.path == "/api/contacts":
+            # Kontak Muse (no. 1): status live dari /api/muses + email
+            # Meta tertaut dari contacts.json (kosong sampai Wahyu isi).
+            # Email HANYA tampil di panel (butuh sesi login) — tidak
+            # pernah disebar via MQTT.
+            hs = wg_handshakes()
+            stored = read_contacts()
+            out = []
+            for m in MUSES:
+                with status_lock:
+                    s = dict(status[m["id"]])
+                h = hs.get(m["ip"])
+                ent = stored.get(m["id"]) or {}
+                out.append({"id": m["id"], "name": m["name"], "ip": m["ip"],
+                            "online": s["online"],
+                            "last_seen": (s["last_seen"] if s["last_seen"] else 0),
+                            "handshake": (h if h else 0),
+                            "email": (ent.get("email") or "") if isinstance(ent, dict) else ""})
+            return self._json({"contacts": out})
         if u.path.startswith("/api/chat/"):
             mid = unquote(u.path.split("/")[-1])
             if mid not in MUSE_IDS:
@@ -2803,10 +3116,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"messages": msgs, "has_more": has_more, "oldest_id": oldest_id})
             if len(parts) == 2 and parts[1] == "brief":
                 return self._json({"brief": group})
+            if len(parts) == 2 and parts[1] == "state":
+                return self._json({"state": read_group_state(gid)})
             if len(parts) == 2 and parts[1] == "files":
                 return self._json({"files": list_group_files(gid)})
             if len(parts) == 2 and parts[1] == "polls":
                 return self._json({"polls": get_polls(gid)})
+            if len(parts) == 2 and parts[1] == "acks":
+                # Ack per-anggota (no. 10): ?ids=msg1,msg2 -> {msg: [muse...]}.
+                qs = parse_qs(u.query)
+                ids = [i for i in (qs.get("ids", [""])[0].split(",")) if i]
+                return self._json({"acks": get_group_acks(gid, ids)})
             if len(parts) >= 3 and parts[1] == "files":
                 rel = "/".join(parts[2:])
                 target = group_file_path(gid, rel)
@@ -2859,6 +3179,30 @@ class Handler(BaseHTTPRequestHandler):
             if not authed_or_mqtt(self):
                 return self._json({"error": "unauthorized"}, 401)
             return self._handle_upload(raw)
+        # Ack per-anggota (no. 10): client Muse menandai otomatis dengan
+        # MQTT Basic auth (tidak punya sesi panel). Diletakkan SEBELUM
+        # gerbang sesi di bawah — endpoint ini memakai authed_or_mqtt
+        # sendiri, seperti /api/upload.
+        m_acks = re.fullmatch(r"/api/groups/(grp-[0-9a-f]{8})/acks", u.path)
+        if m_acks:
+            if not authed_or_mqtt(self):
+                return self._json({"error": "unauthorized"}, 401)
+            try:
+                data = json.loads(raw.decode() or "{}")
+            except ValueError:
+                return self._json({"error": "JSON tidak valid"}, 400)
+            gid = m_acks.group(1)
+            group = get_group(gid)
+            if not group:
+                return self._json({"error": "group tidak ditemukan"}, 404)
+            msg_id = (data.get("msg_id") or "").strip()
+            muse_id = (data.get("muse_id") or "").strip()
+            if not msg_id or muse_id not in (group.get("members") or []):
+                return self._json({"error": "msg_id/muse_id tidak valid"}, 400)
+            n = ack_group_message(gid, msg_id, muse_id)
+            if n is None:
+                return self._json({"error": "gagal mencatat ack"}, 400)
+            return self._json({"ok": True, "count": n})
         if not authed(self):
             return self._json({"error": "unauthorized"}, 401)
         try:
@@ -2899,6 +3243,22 @@ class Handler(BaseHTTPRequestHandler):
             if items is None:
                 return self._json({"error": "Kredensial tidak tersedia."}, 500)
             return self._json({"credentials": items})
+        if u.path == "/api/contacts":
+            # Simpan email Meta tertaut satu Muse (no. 1). Email TIDAK
+            # ditebak/diisi otomatis — Wahyu yang mengisi; kosong = hapus.
+            mid = (data.get("muse_id") or "").strip()
+            email = (data.get("email") or "").strip()
+            if mid not in MUSE_IDS:
+                return self._json({"error": "muse tidak dikenal"}, 400)
+            if not valid_email(email):
+                return self._json({"error": "format email tidak valid"}, 400)
+            stored = read_contacts()
+            if email:
+                stored[mid] = {"email": email}
+            else:
+                stored.pop(mid, None)
+            write_contacts(stored)
+            return self._json({"ok": True, "muse_id": mid, "email": email})
         if u.path.startswith("/api/chat/"):
             mid = unquote(u.path.split("/")[-1])
             text = (data.get("text") or "").strip()
@@ -2944,6 +3304,35 @@ class Handler(BaseHTTPRequestHandler):
                 publish_hold_status(group)
                 publish_group(group, "Grup di-hold", meta={"kind": "system"})
                 return self._json({"ok": True, "group": group})
+            if len(parts) == 2 and parts[1] == "lead":
+                new_lead = (data.get("lead") or "").strip()
+                if not new_lead or new_lead not in (group.get("members") or []):
+                    return self._json({"error": "lead harus salah satu anggota grup"}, 400)
+                group = set_group_lead(gid, new_lead)
+                if not group:
+                    return self._json({"error": "gagal mengganti lead"}, 400)
+                return self._json({"ok": True, "group": group})
+            if len(parts) == 2 and parts[1] == "state":
+                # Wahyu (panel) memperbarui state grup: gabungkan bagian
+                # yang dikirim (items/keys/files digabung per kunci,
+                # resolutions diganti utuh bila dikirim). Lead (Muse)
+                # memperbarui state.json langsung via SSH — bukan lewat
+                # endpoint ini (Muse tidak punya password panel).
+                if not isinstance(data, dict):
+                    return self._json({"error": "state harus objek JSON"}, 400)
+                st = read_group_state(gid)
+                for k in ("items", "keys", "files"):
+                    v = data.get(k)
+                    if isinstance(v, dict):
+                        st[k].update(v)
+                if isinstance(data.get("resolutions"), list):
+                    st["resolutions"] = data["resolutions"]
+                st["group_id"] = gid
+                st["updated_at"] = time.time()
+                st["updated_by"] = "panel"
+                write_group_state(gid, st)
+                sse_broadcast({"type": "group_state", "group_id": gid})
+                return self._json({"ok": True, "state": st})
             if len(parts) == 2 and parts[1] == "unhold":
                 group = set_group_hold(gid, False, by="panel")
                 publish_hold_status(group)

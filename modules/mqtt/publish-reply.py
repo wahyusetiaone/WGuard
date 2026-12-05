@@ -46,7 +46,30 @@ import paho.mqtt.client as mqtt
 
 MEDIA_MAX_BYTES = 25 * 1024 * 1024  # batas media 25 MB (sama dengan panel)
 PANEL_PORT = int(os.environ.get("WGUARD_MQTT_PANEL_PORT", "8090"))
-MUSE_IDS = {"muse-a", "muse-b", "muse-c", "muse-d", "muse-e"}
+
+def _load_muse_ids():
+    """Baca muse-ids.conf (sefolder dengan skrip ini): format 'IP muse-id'
+    per baris. Fallback ke a-j bila file tidak ada/rusak — supaya
+    @muse-f..j ikut dikenali sebagai mention (sebelumnya hardcoded
+    a-e, mention ke F-J diabaikan)."""
+    ids = set()
+    conf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "muse-ids.conf")
+    try:
+        with open(conf, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].startswith("muse-"):
+                    ids.add(parts[1])
+    except OSError:
+        pass
+    if not ids:
+        ids = {f"muse-{c}" for c in "abcdefghij"}
+    return ids
+
+MUSE_IDS = _load_muse_ids()
 
 def parse_mentions(text):
     """Parse @mention dari teks balasan (otomatis — worker cukup menulis
@@ -85,7 +108,7 @@ def resolve_muse_id():
             muse_id = f.read().strip()
     except OSError:
         muse_id = ""
-    if muse_id not in ("muse-a", "muse-b", "muse-c", "muse-d", "muse-e"):
+    if muse_id not in MUSE_IDS:
         print("MUSE_ID tidak dikenal — set env MUSE_ID atau jalankan install.sh dulu",
               file=sys.stderr)
         sys.exit(2)

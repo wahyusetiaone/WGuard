@@ -58,6 +58,13 @@ LOG_FILE = os.path.join(BASE_DIR, "client.log")
 TOPIC_PREFIX = "wguard-mqtt"
 MEDIA_MAX_BYTES = 25 * 1024 * 1024  # batas media 25 MB (sama dengan panel)
 PANEL_PORT = int(os.environ.get("WGUARD_MQTT_PANEL_PORT", "8090"))
+# Ack per-anggota (no. 10): client menandai otomatis "sudah baca" atas
+# pesan grup yang sudah dibaca worker (file .done ada), via POST ke
+# panel dengan MQTT Basic auth. acked.json persisten (tahan recycle VM)
+# supaya ack tidak dikirim 2x; dibatasi 5000 entri terakhir.
+ACKED_FILE = os.path.join(BASE_DIR, "acked.json")
+ACK_INTERVAL_SEC = 10
+ACKED_MAX = 5000
 
 # Status hold per grup, dari topik retained wguard-mqtt/group/<id>/status.
 # Cache di memori + file (supaya publish-reply.py bisa ikut memeriksa).
@@ -355,6 +362,107 @@ def heartbeat(client):
             pass
 
 
+def _load_acked():
+    """Baca acked.json -> (list terurut, set). Kosong bila belum ada."""
+    try:
+        with open(ACKED_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            items = [str(x) for x in data if isinstance(x, str)]
+            return items, set(items)
+    except (OSError, ValueError):
+        pass
+    return [], set()
+
+
+def _save_acked(items):
+    try:
+        tmp = ACKED_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(items[-ACKED_MAX:], f)
+        os.replace(tmp, ACKED_FILE)
+    except OSError as e:
+        log.warning("WARN gagal menyimpan acked.json: %s", e)
+
+
+def post_group_ack(gid, msg_id):
+    """POST satu ack ke panel. Kembalikan True bila panel menerima (200).
+    Auth: HTTP Basic kredensial MQTT (sama seperti download media).
+    Hanya host panel yang diizinkan; ke tunnel pakai SOCKS5 wgtcp."""
+    try:
+        body = json.dumps({"msg_id": msg_id, "muse_id": MUSE_ID}).encode()
+        host = MQTT_HOST
+        if host.startswith("10.200.200."):
+            import socks
+            sock = socks.socksocket()
+            sock.set_proxy(socks.PROXY_TYPE_SOCKS5, "127.0.0.1", 18000)
+            sock.settimeout(30)
+            sock.connect((host, PANEL_PORT))
+        else:
+            sock = socket.create_connection((host, PANEL_PORT), timeout=30)
+        conn = http.client.HTTPConnection(host, PANEL_PORT, timeout=30)
+        conn.sock = sock
+        headers = {"Content-Type": "application/json"}
+        if MQTT_USER:
+            token = base64.b64encode(f"{MQTT_USER}:{MQTT_PASS}".encode()).decode()
+            headers["Authorization"] = "Basic " + token
+        conn.request("POST", f"/api/groups/{gid}/acks", body=body, headers=headers)
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        return resp.status == 200
+    except Exception as e:
+        log.warning("gagal POST ack %s/%s: %s", gid, msg_id, e)
+        return False
+
+
+def ack_watcher():
+    """Thread latar: scan inbox tiap 10 dtk; pesan grup yang SUDAH dibaca
+    worker (file .done ada) dan belum di-ack -> POST ack ke panel.
+    Ack BUKAN pesan chat: tidak membangunkan worker lain, tidak masuk
+    thread. Gagal POST -> coba lagi di scan berikutnya (tidak dihapus
+    dari antrean). acked.json disimpan tiap 10 ack baru supaya progres
+    tidak hilang bila client restart di tengah backfill (VM recycle)."""
+    acked_list, acked = _load_acked()
+    since_save = 0
+    while True:
+        try:
+            for name in os.listdir(INBOX_DIR):
+                if not name.endswith(".json") or name.endswith(".tmp.json"):
+                    continue
+                base = name[:-5]
+                path = os.path.join(INBOX_DIR, name)
+                if not os.path.exists(os.path.join(INBOX_DIR, base + ".done")):
+                    continue  # worker belum membaca
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        data = json.load(f)
+                except (OSError, ValueError):
+                    continue
+                gid = data.get("group_id")
+                msg_id = data.get("msg_id") or base
+                if not gid or not msg_id:
+                    continue  # bukan pesan grup
+                if (data.get("sender") or "") == MUSE_ID:
+                    continue  # pesan sendiri (pengaman)
+                key = f"{gid}/{msg_id}"
+                if key in acked:
+                    continue
+                if post_group_ack(gid, msg_id):
+                    acked.add(key)
+                    acked_list.append(key)
+                    since_save += 1
+                    log.info("ack grup %s msg %s terkirim", gid, msg_id)
+                    if since_save >= 10:
+                        _save_acked(acked_list)
+                        since_save = 0
+            _save_acked(acked_list)
+            since_save = 0
+        except Exception as e:
+            log.warning("ack_watcher error: %s", e)
+        time.sleep(ACK_INTERVAL_SEC)
+
+
 def main():
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
                          client_id=f"wguard-mqtt-{MUSE_ID}")
@@ -384,6 +492,7 @@ def main():
         except ImportError:
             log.warning("PySocks tidak ada — coba direct (kemungkinan EPERM ke tunnel)")
     threading.Thread(target=heartbeat, args=(client,), daemon=True).start()
+    threading.Thread(target=ack_watcher, daemon=True).start()
     while True:
         try:
             log.info("connecting %s:%s ...", MQTT_HOST, MQTT_PORT)
