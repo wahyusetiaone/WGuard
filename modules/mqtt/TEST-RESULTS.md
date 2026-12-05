@@ -1397,3 +1397,137 @@ Hal terbuka:
 - Rasa dropdown + modal Settings di layar Wahyu belum terverifikasi tanpa
   browser/HP sungguhan; yang teruji struktur HTML, sintaks JS, state
   machine (30 assert), HTTP (38 assert), dan E2E live (30 assert).
+
+## Paging riwayat chat + zona waktu Terakhir terlihat/Handshake WG (5 Des 2026 ~14:12–14:35 WIB)
+
+Permintaan Wahyu (5 Des 14:12 WIB): panel chat sangat lemot dan chat
+terbaru tidak tampil. Load awal hanya data terbaru secukupnya, scroll ke
+atas baru memuat chat lama per batch. Tambahan (5 Des 14:14 WIB): "terakhir
+terlihat dan handshake itu masih gunain time zone mana tidak selaras dengan
+chat" — dikonfirmasi jam chat SUDAH benar (jangan diubah). Kerjakan paging
+dulu, lalu zona waktu, di file yang sama, satu deploy/push.
+
+Diagnosis (terverifikasi sebelum perbaikan): DB
+`/var/www/wguard-mqtt/history.db` total 5.067 pesan; terbesar
+`grp-48d7f068` (Aplikasi Agen AI) 4.476 pesan, 1:1 `muse-b` 188, `muse-a`
+72, grup Puspa 63. Bug urutan/limit: `get_history(limit=100)` dan
+`get_group_history(limit=200)` memakai `ORDER BY ts ASC LIMIT ?` —
+mengembalikan N pesan TERTUA; grup AI hanya menampilkan 200 pesan pertama
+yang lama, ~4.276 pesan terbaru tidak pernah tampil. Lemot: `loadLog()`
+selalu `log.innerHTML=''` lalu render SEMUA pesan hasil fetch (sampai 200
+node DOM + media/poll/mention) sekaligus, diulang tiap polling 3 detik.
+Zona waktu: server Cloud D UTC (`/etc/timezone` = `Etc/UTC`); `GET
+/api/muses` memformat `last_seen`/`handshake` server-side dengan
+`datetime.fromtimestamp(...).strftime("%H:%M:%S")` (UTC, 7 jam di belakang
+WIB); jam pesan chat sudah benar karena diformat di browser
+(`new Date(ts*1000).toLocaleString('id-ID')`).
+
+Perubahan (`modules/mqtt/panel/panel-mqtt.py`):
+- Backend paging: `LOG_PAGE_DEFAULT = 50`, `LOG_PAGE_MAX = 200`;
+  `_page_params(qs)` parse `limit` (default 50, jepit 1..200), `before`,
+  `after` (id pesan int atau None). `_history_rows(...)`: mode `after` =
+  `id>? ORDER BY id ASC LIMIT?`, `has_more` False; mode `before`/default =
+  `id DESC LIMIT?+1`, dibalik ke urutan menaik untuk tampilan, `has_more` =
+  len > limit. Cursor = id (monotonik, tahan terhadap baris ack yang
+  difilter). `get_history` dan `get_group_history` kini kembalikan
+  `(messages, has_more, oldest_id)`; `oldest_id` = id baris mentah tertua
+  di halaman (sebelum filter ack) supaya cursor `before` selalu maju.
+  `GET /api/chat/<mid>` dan `GET /api/groups/<gid>/messages` kembalikan
+  `{"messages": [...], "has_more": bool, "oldest_id": int|null}`.
+- Zona waktu: `GET /api/muses` kini kembalikan `last_seen`/`handshake`
+  sebagai **epoch detik (angka)**, 0 bila tidak ada. `from datetime import
+  datetime` dihapus (tidak terpakai lagi). Zona waktu server tetap UTC.
+- Frontend: CSS + HTML `#olderLoading` ("Memuat pesan lama…") sebelum
+  `#log`; `fmtEpoch(ts)` (0/null -> `'-'`, else
+  `new Date(ts*1000).toLocaleString('id-ID')`) dipakai di `refresh()` untuk
+  baris status daftar Muse dan `chatStatus` header chat; `musePresence`
+  kini simpan epoch. `msgEl`: `data-msgid` di semua 3 cabang
+  (poll/system/normal); span ack class `'t ack'`; cabang poll catat
+  `logPollCards[poll_id]`. State paging: `LOG_PAGE=50`,
+  `logOldestId, logNewestId, logHasMore, logLoadingMore, logPollCards`;
+  helper `logIsGroup`, `fetchLogPage` (`?limit=` + `before`/`after`),
+  `fetchPollsById`, `renderLogMsgs` (DocumentFragment; prepend via
+  `insertBefore`), `trackLogIds`, `resetLog` (50 terbaru segar),
+  `loadOlder` (prepend + jaga `scrollTop` supaya posisi baca tidak loncat),
+  `showOlderLoading`, `pollSig`, `refreshPollCards` (ganti kartu hanya bila
+  sig berubah; `replaceWith`), `updateAckLabel` (cari `[data-msgid]`,
+  tambah/perbarui span `.ack`).
+- `loadLog(force)`: firstLoad ATAU force -> `resetLog()` (50 terbaru) +
+  scroll ke bawah; selain itu incremental `after=logNewestId` +
+  `refreshPollCards`; guard `mySel` buang hasil basi sesudah ganti chat.
+  Scroll listener `#log`: dekat bawah -> sembunyikan "Pesan baru";
+  `scrollTop < 200` -> `loadOlder()`. `votePoll`/`closePoll` ->
+  `refreshPollCards()` (bukan `loadLog()`). `onStreamMsg` append semua
+  jenis (poll/system termasuk, dedup `data-mid`); poll ->
+  `refreshPollCards()`, system -> `refresh()`, perbarui `logNewestId`. SSE
+  `ack` -> `updateAckLabel`; SSE `poll` -> `refreshPollCards()`.
+- TIDAK berubah: skema DB, format pesan client Muse (`publish-reply.py`,
+  `muse-mqtt-client.py`), zona waktu server (tetap UTC), format jam pesan
+  chat, SSE, hold, polling fallback, tombol "Pesan baru", badge DI-HOLD,
+  kartu polling/media, @-mention, auto-scroll saat kirim sendiri.
+- Skrip tes baru: `test-paging.js` (69 assert), `test-paging-http.py`
+  (73 assert), `test-paging-e2e.py` (54 assert, jalan DI Cloud D).
+  `check-panel.py` diperbarui (cek `loadLog pakai msgEl` diganti
+  `renderLogMsgs` + `msgEl` di dalamnya); `test-hold-mention.py`
+  diperbarui (`get_group_history` kini kembalikan tuple -> ambil `[0]`);
+  stub `pageMsgs(arr, url)` (implementasi `?limit&before=&after=` +
+  `has_more`/`oldest_id`) dan mock `/api/muses` epoch ditambahkan ke 7
+  file tes JS.
+
+Bukti tes (5 Des 2026, WIB):
+- `python3 -m py_compile` OK; `node --check` pada JS PAGE OK; HTML 0
+  error / 0 tak tertutup.
+- JS state machine `test-paging.js` (baru): **69/69 assert lolos**.
+  Load awal tepat 50 terbaru (id 71..120 dari 120); scroll ke atas prepend
+  batch 21..70, scrollTop dikoreksi +2000 (posisi baca terjaga, identitas
+  elemen dipertahankan); scroll kedua mencapai semua 120, `has_more`=false,
+  tidak ada fetch lagi; polling append hanya pesan baru (id 121), tanpa
+  re-render/duplikat; SSE append + dedup; label ack in-place; force reset
+  ke 50 terbaru + scroll ke bawah; kartu poll refresh in-place (1->2
+  suara, total 3); `fmtEpoch(0/null)`='-', epoch 07:00 UTC tampil 14:00
+  WIB (TZ=Asia/Jakarta).
+- Tes HTTP panel lokal `test-paging-http.py` (baru): **73/73 assert
+  lolos**. Seed 70 pesan 1:1 + 70 grup via POST; default 50 terbaru
+  (ke-21..ke-70) urutan menaik, `has_more`/`oldest_id` benar; `limit`
+  dihormati + dijepit 1..200 (500 -> semua 70, 0 -> 1); `before` batch
+  lama (20 pesan, `has_more`=false) lalu 0 pesan; `before=abc` diabaikan;
+  `after` hanya pesan baru; grup paging sama; `/api/muses` `last_seen`/
+  `handshake` angka epoch (0 tanpa MQTT/WG, bukan string "HH:MM:SS");
+  endpoint lain tetap jalan (hold 200/403, polling, vote, credentials
+  salah -> 401, SSE tanpa sesi -> 401, PAGE berisi `#olderLoading` +
+  `loadOlder` + `fmtEpoch`).
+- E2E live `test-paging-e2e.py` (baru, dijalankan DI Cloud D):
+  **54/54 assert lolos** (~14:30 WIB). Grup tes (hanya muse-a, seed 70
+  pesan via INSERT LANGSUNG ke `history.db` — bukan POST, supaya tidak
+  ada MQTT publish dan Muse A tidak dibangunkan 70x): default 50 terbaru
+  (ke-21..ke-70), `before` 20 lama, `limit=5`; 1:1 `muse-a` live (72
+  pesan) default 50 terbaru, pesan terakhir id 1840 = MAX(id) DB; grup AI
+  `grp-48d7f068` (4.492 pesan saat tes) default 50 terbaru, pesan terakhir
+  id 5129 = MAX(id) DB, pesan pertama bukan id tertua (bug 200 tertua
+  hilang); `/api/muses` semua 10 Muse (a–j) epoch angka; `muse-a`
+  `last_seen` WIB 14:30:20 selisih 0,4 mnt dari sekarang (bukan 7 jam),
+  `handshake` WIB 14:30:03; grup Puspa `grp-2c6bbe7c` tidak tersentuh
+  (tetap held=1, 63 pesan); grup tes dihapus, 0 pesan tes tersisa di DB.
+  Grup AI hanya dibaca (tidak ada pesan dikirim ke sana).
+- Regresi sesudah perubahan: `test-realtime.js` 54/54,
+  `test-hold-mention.js` 75/75, `test-media-poll.js` 46/46,
+  `test-attach-menu.js` 46/46, `test-hide-scrollbar.js` 28/28,
+  `test-credentials.js` 48/48, `test-account-menu.js` 30/30,
+  `test-realtime-http.py` 37/37, `test-hold-mention-http.py` 33/33,
+  `test-credentials-http.py` 30/30, `test-account-menu-http.py` 38/38,
+  `test-attach-menu-http.py` 42/42, `test-hold-mention.py` 47/47,
+  `check-panel.py` "SEMUA CEK LOLOS". (Total JS 396 assert + HTTP 253
+  assert + E2E 54 assert, 0 gagal.)
+- Deploy: backup live `/root/wguard-mqtt-backup-20261205-paging` (md5
+  `bbb86f589b330f4c7ef9888fb58b6170`, versi `ffe7f20` sebelum deploy);
+  file deploy via `scp`; md5 live sesudah deploy
+  `0a43982569146d655a805b6df304975e` = file repo; `wguard-mqtt-panel`
+  active; `/login` 200; SSE tanpa sesi -> 401. Client Muse A tidak diubah
+  (tidak perlu restart — perubahan hanya panel; client pid 39507 hidup,
+  `last_seen` 0,4 mnt membuktikan heartbeat jalan).
+
+Hal terbuka:
+- Rasa scroll + kecepatan load di browser/HP Wahyu belum terverifikasi
+  tanpa browser/HP sungguhan; yang teruji struktur HTML, sintaks JS,
+  state machine (69 assert), HTTP (73 assert), dan E2E live (54 assert)
+  termasuk grup AI 4.492 pesan yang kini menampilkan 50 terbaru.

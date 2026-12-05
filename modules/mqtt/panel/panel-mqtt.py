@@ -35,6 +35,14 @@ mengikuti gaya panel.py WGuard:
   begitu sampai (tanpa nunggu polling 3 detik). Polling loadLog tetap
   jalan sebagai fallback saat stream putus (interval dijeda saat realtime
   hidup, nyala lagi saat putus).
+- Riwayat chat di-paging: load awal 50 pesan TERBARU, scroll ke atas
+  memuat 50 pesan lama per batch (prepend, posisi baca dijaga).
+  GET /api/chat/<id> dan /api/groups/<id>/messages dukung
+  ?limit&before=<id>&after=<id>, kembalikan has_more + oldest_id.
+  Polling hanya mengambil pesan baru (after=id terakhir).
+- Jam 'Terakhir terlihat'/'Handshake WG' di /api/muses berupa epoch
+  detik (angka); diformat di browser (zona waktu lokal, sama seperti
+  jam chat) — server tetap UTC, tidak diubah.
 - Status online = MQTT last-will retained di .../status (online/offline)
   + handshake WireGuard terakhir bila `wg show` tersedia.
 
@@ -65,7 +73,6 @@ import subprocess
 import threading
 import time
 import uuid
-from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -342,18 +349,70 @@ def mark_acked(muse_id, msg_id, ack_ts):
         sse_broadcast({"type": "ack", "muse_id": muse_id, "msg_id": msg_id,
                        "ack_ts": ack_ts})
 
-def get_history(muse_id, limit=100):
+# Batas halaman riwayat chat: load awal + tiap batch scroll ke atas.
+LOG_PAGE_DEFAULT = 50
+LOG_PAGE_MAX = 200
+
+def _page_params(qs):
+    """limit/before/after dari query string riwayat. limit default 50,
+    dijepit 1..200; before/after = id pesan (int) atau None bila kosong."""
+    try:
+        limit = int((qs.get("limit") or [""])[0] or LOG_PAGE_DEFAULT)
+    except ValueError:
+        limit = LOG_PAGE_DEFAULT
+    limit = max(1, min(LOG_PAGE_MAX, limit))
+
+    def _int(name):
+        try:
+            v = (qs.get(name) or [""])[0]
+            return int(v) if v else None
+        except ValueError:
+            return None
+    return limit, _int("before"), _int("after")
+
+def _history_rows(select, where, params, limit, before_id, after_id):
+    """Satu halaman riwayat: pesan TERBARU dulu (ORDER BY id DESC),
+    dibalik ke urutan tampil (menaik). before_id = muat yang lebih lama
+    dari id itu; after_id = muat yang lebih baru dari id itu (dipakai
+    polling pesan baru). Kembalikan (baris, has_more): has_more True bila
+    masih ada pesan lebih lama di luar halaman ini (diuji dengan
+    mengambil limit+1 baris). id dipakai sebagai kursor karena monoton
+    dengan urutan sisip — tahan terhadap baris ack yang difilter."""
+    q = "SELECT " + select + " FROM messages WHERE " + where
+    args = list(params)
+    if after_id is not None:
+        q += " AND id>? ORDER BY id ASC LIMIT ?"
+        args += [after_id, limit]
+        with DB_LOCK:
+            rows = DB.execute(q, args).fetchall()
+        return rows, False
+    if before_id is not None:
+        q += " AND id<? ORDER BY id DESC LIMIT ?"
+        args += [before_id, limit + 1]
+    else:
+        q += " ORDER BY id DESC LIMIT ?"
+        args += [limit + 1]
     with DB_LOCK:
-        rows = DB.execute(
-            "SELECT id,direction,text,ts,msg_id,ack_ts,meta FROM messages WHERE muse_id=? ORDER BY ts ASC LIMIT ?",
-            (muse_id, limit)).fetchall()
+        rows = DB.execute(q, args).fetchall()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    rows.reverse()
+    return rows, has_more
+
+def get_history(muse_id, limit=LOG_PAGE_DEFAULT, before_id=None, after_id=None):
+    rows, has_more = _history_rows(
+        "id,direction,text,ts,msg_id,ack_ts,meta", "muse_id=?", (muse_id,),
+        limit, before_id, after_id)
+    # oldest_id = id baris tertua di halaman ini (sebelum filter ack),
+    # supaya kursor 'before' selalu maju walau ada baris yang difilter.
+    oldest_id = rows[0][0] if rows else None
     out = []
     for r in rows:
         if r[1] == "in" and is_ack_text(r[2]) is not None:
             continue  # lapis kedua: ack tak boleh jadi bubble, apa pun jalurnya
         out.append({"id": r[0], "direction": r[1], "text": r[2], "ts": r[3], "msg_id": r[4],
                     "ack_ts": r[5], "meta": _meta_parse(r[6])})
-    return out
+    return out, has_more, oldest_id
 
 # ---------- grup multi-Muse (generic) ----------
 def group_dir(gid):
@@ -461,13 +520,13 @@ def delete_group(gid):
     import shutil
     shutil.rmtree(group_dir(gid), ignore_errors=True)
 
-def get_group_history(gid, limit=200):
-    with DB_LOCK:
-        rows = DB.execute(
-            "SELECT id,direction,text,ts,msg_id,ack_ts,sender,meta FROM messages "
-            "WHERE group_id=? ORDER BY ts ASC LIMIT ?", (gid, limit)).fetchall()
+def get_group_history(gid, limit=LOG_PAGE_DEFAULT, before_id=None, after_id=None):
+    rows, has_more = _history_rows(
+        "id,direction,text,ts,msg_id,ack_ts,sender,meta", "group_id=?", (gid,),
+        limit, before_id, after_id)
+    oldest_id = rows[0][0] if rows else None
     return [{"id": r[0], "direction": r[1], "text": r[2], "ts": r[3], "msg_id": r[4],
-             "ack_ts": r[5], "sender": r[6], "meta": _meta_parse(r[7])} for r in rows]
+             "ack_ts": r[5], "sender": r[6], "meta": _meta_parse(r[7])} for r in rows], has_more, oldest_id
 
 def group_file_path(gid, rel):
     """Jalur file di dalam files/ grup; tolak traversal (../, absolut)."""
@@ -1113,6 +1172,8 @@ border-radius:8px;padding:12px;margin:0 0 10px;min-height:0}
 #newMsgBtn{display:none;align-self:center;align-items:center;gap:6px;margin:0 0 8px;
 padding:6px 12px;font-size:13px;background:#222;color:#eee;border:1px solid #666;border-radius:999px}
 #newMsgBtn.show{display:inline-flex}
+#olderLoading{display:none;align-self:center;font-size:12px;color:#999;margin:0 0 8px}
+#olderLoading.show{display:block}
 @media(max-width:700px){
 header{padding:10px 12px}header .sub{display:none}
 .chat{padding:12px}
@@ -1252,6 +1313,7 @@ overflow-y:auto;z-index:25;box-shadow:0 8px 24px rgba(0,0,0,.5)}
 <div id="chatHead"><div class="headMain"><button id="musePicker" onclick="openDrawer()" title="Pilih Muse"><span id="chatTitle">Chat</span><span class="holdBadge" id="holdBadge">DI-HOLD</span><svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg></button><div class="st" id="chatStatus"></div></div><button id="filesToggle" class="ghost" onclick="toggleFilesPanel()" aria-label="Tampilkan atau sembunyikan Explorer" title="Tampilkan Explorer"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/></svg><span>Explorer</span></button></div>
 <div id="chatBody">
 <div id="chatMain">
+<div id="olderLoading">Memuat pesan lama…</div>
 <div id="log"></div>
 <button id="newMsgBtn" onclick="jumpToBottom()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12l7 7 7-7"/></svg><span>Pesan baru</span></button>
 <div id="attachBar"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="flex:none"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg><span class="nm" id="attachName"></span><span class="sz" id="attachSize"></span><span class="err" id="attachErr"></span><button onclick="clearAttach()" aria-label="Hapus lampiran"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
@@ -1358,6 +1420,10 @@ let sel=storedSel();
 let groups=[];
 let currentGroup=null;   // objek grup aktif (diisi refresh)
 let musePresence={};     // id Muse -> {online, last_seen} (diisi refresh)
+// Epoch detik -> jam lokal browser (WIB di perangkat Wahyu), sama seperti
+// jam pesan chat. 0/null = belum ada -> '-'. API /api/muses mengembalikan
+// epoch (angka); pemformatan TIDAK dilakukan di server (UTC).
+function fmtEpoch(ts){if(!ts)return '-';return new Date(ts*1000).toLocaleString('id-ID');}
 let expPage=null;        // halaman Explorer yang dibuka: details/files/members/settings
 let keyCreds=null;      // null = Key terkunci; array = kredensial yang sudah dibuka
 let keyPwOpen=false;    // kolom password Key sedang ditampilkan
@@ -1390,7 +1456,7 @@ async function refresh(){
     nm.appendChild(dot);nm.appendChild(document.createTextNode(m.name));
     const ip=document.createElement('div');ip.className='ip';ip.textContent=m.ip;
     const st=document.createElement('div');st.className='st';
-    st.textContent=(m.online?'Online':'Offline')+' • Terakhir terlihat: '+(m.last_seen||'-')+' • Handshake WG: '+(m.handshake||'-');
+    st.textContent=(m.online?'Online':'Offline')+' • Terakhir terlihat: '+fmtEpoch(m.last_seen)+' • Handshake WG: '+fmtEpoch(m.handshake);
     wrap.append(nm,ip,st);c.appendChild(wrap);list.appendChild(c);
   });
   const glist=document.getElementById('glist');glist.innerHTML='';
@@ -1411,7 +1477,7 @@ async function refresh(){
   if(cur){
     currentGroup=null;
     document.getElementById('chatTitle').textContent='Chat — '+cur.name;
-    document.getElementById('chatStatus').textContent=(cur.online?'Online':'Offline')+' • '+cur.ip+' • Terakhir terlihat: '+(cur.last_seen||'-');
+    document.getElementById('chatStatus').textContent=(cur.online?'Online':'Offline')+' • '+cur.ip+' • Terakhir terlihat: '+fmtEpoch(cur.last_seen);
     inpEl.placeholder='Tulis pesan ke Muse ini...';
     applyHoldUI();
   } else if(isGroup){
@@ -1971,13 +2037,13 @@ async function votePoll(pollId,idx){
   if(!currentGroup)return;
   try{await api('/api/groups/'+currentGroup.id+'/polls/'+pollId+'/vote',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({option_index:idx})});}
   catch(e){}
-  await loadLog();
+  await refreshPollCards();
 }
 async function closePoll(pollId){
   if(!currentGroup)return;
   try{await api('/api/groups/'+currentGroup.id+'/polls/'+pollId+'/close',{method:'POST'});}
   catch(e){}
-  await loadLog();
+  await refreshPollCards();
 }
 // ---------- Modal buat polling ----------
 function openPollModal(){
@@ -2110,11 +2176,16 @@ function msgEl(m,isGroup,pollsById){
   if(isGroup&&meta&&meta.kind==='poll'){
     const el=pollCardEl(m,(pollsById||{})[meta.poll_id]);
     if(m.id!=null)el.dataset.mid=m.id;
+    if(m.msg_id)el.dataset.msgid=m.msg_id;
+    // Catat kartu polling supaya vote/tutup bisa di-refresh in-place
+    // tanpa render ulang log (lihat refreshPollCards).
+    if(meta.poll_id)logPollCards[meta.poll_id]={m:m,el:el,sig:pollSig((pollsById||{})[meta.poll_id]||{})};
     return el;
   }
   if(isGroup&&meta&&meta.kind==='system'){
     const el=document.createElement('div');el.className='sysmsg';
     if(m.id!=null)el.dataset.mid=m.id;
+    if(m.msg_id)el.dataset.msgid=m.msg_id;
     const s=document.createElement('span');s.textContent=m.text||'';
     el.appendChild(s);return el;
   }
@@ -2124,6 +2195,7 @@ function msgEl(m,isGroup,pollsById){
   const el=document.createElement('div');
   el.className='msg '+(m.direction==='out'?'out':'in');
   if(m.id!=null)el.dataset.mid=m.id;
+  if(m.msg_id)el.dataset.msgid=m.msg_id;
   if(meta&&meta.kind==='media')el.appendChild(mediaEl(meta));
   if(m.text){
     if(isGroup)appendTextWithMentions(el,m.text);
@@ -2138,14 +2210,59 @@ function msgEl(m,isGroup,pollsById){
   }
   el.appendChild(t);
   if(!isGroup&&m.direction==='out'&&m.ack_ts){
-    const a=document.createElement('span');a.className='t';
+    const a=document.createElement('span');a.className='t ack';
     a.textContent='Diterima • '+new Date(m.ack_ts*1000).toLocaleTimeString('id-ID',{hour:'2-digit',minute:'2-digit'});
     el.appendChild(a);
   }
   return el;
 }
+// ---------- Paging riwayat chat ----------
+// Load awal hanya 50 pesan TERBARU; scroll ke atas memuat batch lama (50)
+// dan prepend tanpa menggeser posisi baca. Polling/SSE hanya mengambil
+// pesan baru (after=id terbaru) — tidak render ulang seluruh riwayat.
+const LOG_PAGE=50;
+let logOldestId=null,logNewestId=null,logHasMore=false,logLoadingMore=false;
+let logPollCards={}; // poll_id -> {m, el, sig} (refresh kartu polling in-place)
+function logIsGroup(){return sel&&sel.indexOf('group:')===0;}
+async function fetchLogPage(q){
+  const base=logIsGroup()?'/api/groups/'+sel.slice(6)+'/messages':'/api/chat/'+sel;
+  return api(base+q);
+}
+async function fetchPollsById(){
+  if(!logIsGroup())return {};
+  let pollsById={};
+  try{const pd=await api('/api/groups/'+sel.slice(6)+'/polls');(pd.polls||[]).forEach(p=>{pollsById[p.id]=p;});}catch(e){}
+  return pollsById;
+}
+function renderLogMsgs(msgs,pollsById,prepend){
+  const log=document.getElementById('log');
+  const frag=document.createDocumentFragment();
+  msgs.forEach(m=>{const el=msgEl(m,logIsGroup(),pollsById);if(el)frag.appendChild(el);});
+  if(prepend&&log.firstChild)log.insertBefore(frag,log.firstChild);
+  else log.appendChild(frag);
+}
+function trackLogIds(d){
+  if(d.messages&&d.messages.length){
+    const newest=d.messages[d.messages.length-1].id;
+    if(newest!=null)logNewestId=(logNewestId==null?newest:Math.max(logNewestId,newest));
+  }
+  if(d.oldest_id!=null)logOldestId=d.oldest_id;
+  logHasMore=!!d.has_more;
+}
+async function resetLog(){
+  const log=document.getElementById('log');
+  const pollsById=await fetchPollsById();
+  const d=await fetchLogPage('?limit='+LOG_PAGE);
+  log.innerHTML='';
+  logPollCards={};
+  logOldestId=null;logNewestId=null;logHasMore=false;
+  renderLogMsgs(d.messages,pollsById,false);
+  trackLogIds(d);
+  showOlderLoading(false);
+}
 async function loadLog(force){
   if(!sel)return;
+  const mySel=sel;
   const log=document.getElementById('log');
   const wasNearBottom=isNearBottom(log);
   const firstLoad=(sel!==lastLogSel);
@@ -2157,20 +2274,80 @@ async function loadLog(force){
     else{log.scrollTop=prevTop;if(newCount>prevCount)newBelow=true;}
     logMsgCount=newCount;lastLogSel=sel;showNewMsgBtn(newBelow);
   };
-  if(sel.indexOf('group:')===0){
-    const gid=sel.slice(6);
-    const d=await api('/api/groups/'+gid+'/messages');
-    let pollsById={};
-    try{const pd=await api('/api/groups/'+gid+'/polls');(pd.polls||[]).forEach(p=>{pollsById[p.id]=p;});}catch(e){}
-    log.innerHTML='';
-    d.messages.forEach(m=>{const el=msgEl(m,true,pollsById);if(el)log.appendChild(el);});
+  // Muat pertama/ganti chat ATAU force (sesudah kirim/buat polling/
+  // hold): muat ulang 50 pesan terbaru + scroll ke bawah.
+  if(firstLoad||force){
+    await resetLog();
+    if(sel!==mySel)return; // ganti chat di tengah muat: abaikan hasil basi
     done();
     return;
   }
-  const d=await api('/api/chat/'+sel);
-  log.innerHTML='';
-  d.messages.forEach(m=>{const el=msgEl(m,false);if(el)log.appendChild(el);});
+  // Refresh biasa (polling 3 detik / SSE / sesudah kirim): hanya pesan baru
+  // sejak id terakhir — tanpa render ulang seluruh riwayat.
+  const pollsById=await fetchPollsById();
+  if(sel!==mySel)return;
+  let d;
+  try{d=await fetchLogPage('?limit='+LOG_PAGE+(logNewestId!=null?'&after='+logNewestId:''));}
+  catch(e){return;}
+  if(sel!==mySel)return;
+  if(d.messages&&d.messages.length){
+    renderLogMsgs(d.messages,pollsById,false);
+    trackLogIds(d);
+  }
+  // Kartu polling bisa berubah tanpa pesan baru (vote/tutup): refresh in-place.
+  await refreshPollCards(pollsById);
   done();
+}
+// Muat batch pesan yang lebih lama (scroll ke atas). Prepend di atas
+// tanpa menggeser posisi baca: scrollTop dikoreksi selisih tinggi.
+async function loadOlder(){
+  if(!sel||logLoadingMore||!logHasMore||logOldestId==null)return;
+  const mySel=sel;
+  logLoadingMore=true;showOlderLoading(true);
+  const log=document.getElementById('log');
+  const prevH=log.scrollHeight,prevTop=log.scrollTop;
+  try{
+    const pollsById=await fetchPollsById();
+    const d=await fetchLogPage('?limit='+LOG_PAGE+'&before='+logOldestId);
+    if(sel!==mySel)return;
+    if(d.messages&&d.messages.length)renderLogMsgs(d.messages,pollsById,true);
+    trackLogIds(d);
+    log.scrollTop=prevTop+(log.scrollHeight-prevH);
+    logMsgCount=log.childElementCount;
+  }catch(e){}
+  logLoadingMore=false;showOlderLoading(false);
+}
+function showOlderLoading(on){const el=document.getElementById('olderLoading');if(el)el.classList.toggle('show',!!on);}
+// Tanda tangan isi polling (untuk tahu kartu berubah atau tidak).
+function pollSig(p){p=p||{};return [(p.closed?1:0),(p.total||0),(p.counts||[]).join(','),(p.votes||[]).length].join('|');}
+// Refresh kartu polling yang sudah tampil (vote/tutup) tanpa render ulang log.
+async function refreshPollCards(pollsById){
+  if(!logIsGroup())return;
+  if(!pollsById)pollsById=await fetchPollsById();
+  for(const pid in logPollCards){
+    const rec=logPollCards[pid];
+    const poll=pollsById[pid];
+    if(!poll)continue;
+    if(rec.sig===pollSig(poll))continue; // tidak berubah: jangan ganti elemen
+    const fresh=pollCardEl(rec.m,poll);
+    if(rec.m.id!=null)fresh.dataset.mid=rec.m.id;
+    if(rec.m.msg_id)fresh.dataset.msgid=rec.m.msg_id;
+    rec.el.replaceWith(fresh);
+    rec.el=fresh;rec.sig=pollSig(poll);
+  }
+}
+// Tandai pesan 'out' sebagai diterima (label "Diterima • jam") tanpa render ulang.
+function updateAckLabel(msgId,ackTs){
+  if(!msgId)return;
+  const log=document.getElementById('log');
+  const el=log.querySelector('[data-msgid="'+msgId+'"]');
+  if(!el)return;
+  let a=el.querySelector('.ack');
+  if(!a){
+    a=document.createElement('span');a.className='t ack';
+    el.appendChild(a);
+  }
+  a.textContent='Diterima • '+new Date(ackTs*1000).toLocaleTimeString('id-ID',{hour:'2-digit',minute:'2-digit'});
 }
 const inp=document.getElementById('inp');
 const sendBtn=document.getElementById('sendBtn');
@@ -2320,7 +2497,12 @@ async function sendBroadcast(){
   clearAttach();
   await loadLog(true);
 }
-document.getElementById('log').addEventListener('scroll',()=>{const log=document.getElementById('log');if(isNearBottom(log)){newBelow=false;showNewMsgBtn(false);}});
+document.getElementById('log').addEventListener('scroll',()=>{
+  const log=document.getElementById('log');
+  if(isNearBottom(log)){newBelow=false;showNewMsgBtn(false);}
+  // Dekat atas: muat batch pesan yang lebih lama (paging, tanpa loncat).
+  if(log.scrollTop<200)loadOlder();
+});
 renderExpMenu();
 // ---------- Realtime SSE (panel -> browser) ----------
 // Pesan baru didorong panel lewat EventSource begitu sampai di panel
@@ -2362,11 +2544,13 @@ function startStream(){
     if(!d||!d.type)return;
     if(d.type==='message')onStreamMsg(d.message);
     else if(d.type==='ack'){
-      if(sel&&sel.indexOf('group:')!==0&&d.muse_id===sel)loadLog();
+      // Ack hanya mengubah label "Diterima" di pesan 'out' — update in-place.
+      if(sel&&sel.indexOf('group:')!==0&&d.muse_id===sel)updateAckLabel(d.msg_id,d.ack_ts);
     }
     else if(d.type==='presence'||d.type==='hold')refresh();
     else if(d.type==='poll'){
-      if(sel&&sel.indexOf('group:')===0&&d.group_id===sel.slice(6))loadLog();
+      // Vote/tutup polling: kartu polling di-refresh in-place (tanpa pesan baru).
+      if(sel&&sel.indexOf('group:')===0&&d.group_id===sel.slice(6))refreshPollCards();
     }
   };
   es.onerror=()=>{
@@ -2378,6 +2562,9 @@ function startStream(){
 }
 // Tambah satu pesan SSE ke log (tanpa reload penuh). Dedup by id:
 // pesan yang sudah ada (mis. dari loadLog sesudah kirim) tidak ditambah.
+// Poll & pengumuman sistem juga di-append seperti pesan biasa (bukan
+// render ulang penuh); kartu polling lalu di-refresh in-place, status
+// hold di-refresh.
 function onStreamMsg(m){
   if(!m||!sel)return;
   const isGroup=sel.indexOf('group:')===0;
@@ -2386,22 +2573,18 @@ function onStreamMsg(m){
   const log=document.getElementById('log');
   if(m.id!=null&&log.querySelector('[data-mid="'+m.id+'"]'))return;
   const meta=m.meta||null;
-  if(meta&&(meta.kind==='poll'||meta.kind==='system')){
-    // Poll & pengumuman sistem butuh data terbaru (hasil polling,
-    // status hold): render ulang penuh.
-    loadLog();
-    if(meta.kind==='system')refresh();
-    return;
-  }
   const wasNearBottom=isNearBottom(log);
   const prevTop=log.scrollTop;
   const el=msgEl(m,isGroup);
   if(!el)return;
   log.appendChild(el);
   logMsgCount=log.childElementCount;
+  if(m.id!=null)logNewestId=(logNewestId==null?m.id:Math.max(logNewestId,m.id));
   if(wasNearBottom){log.scrollTop=log.scrollHeight;newBelow=false;}
   else{log.scrollTop=prevTop;newBelow=true;}
   showNewMsgBtn(newBelow);
+  if(meta&&meta.kind==='poll')refreshPollCards();
+  if(meta&&meta.kind==='system')refresh();
 }
 refresh();refreshTimer=setInterval(refresh,5000);loadLogTimer=setInterval(loadLog,3000);startStream();
 </script></body></html>""".replace("__BOLT__", SVG_BOLT)
@@ -2587,16 +2770,20 @@ class Handler(BaseHTTPRequestHandler):
                 h = hs.get(m["ip"])
                 out.append({"id": m["id"], "name": m["name"], "ip": m["ip"],
                             "online": s["online"], "last_will": s["last_will"],
-                            "last_seen": (datetime.fromtimestamp(s["last_seen"]).strftime("%H:%M:%S")
-                                         if s["last_seen"] else "-"),
-                            "handshake": (datetime.fromtimestamp(h).strftime("%H:%M:%S")
-                                         if h else "-")})
+                            # Epoch detik (angka), BUKAN string jam: server di
+                            # UTC, jadi pemformatan jam dilakukan browser
+                            # (zona waktu lokal, sama seperti jam chat).
+                            # 0 = tidak ada -> tampil '-'.
+                            "last_seen": (s["last_seen"] if s["last_seen"] else 0),
+                            "handshake": (h if h else 0)})
             return self._json({"mqtt": mqtt_connected, "muses": out})
         if u.path.startswith("/api/chat/"):
             mid = unquote(u.path.split("/")[-1])
             if mid not in MUSE_IDS:
                 return self._json({"error": "muse tidak dikenal"}, 404)
-            return self._json({"messages": get_history(mid)})
+            limit, before_id, after_id = _page_params(parse_qs(u.query))
+            msgs, has_more, oldest_id = get_history(mid, limit, before_id, after_id)
+            return self._json({"messages": msgs, "has_more": has_more, "oldest_id": oldest_id})
         if u.path == "/api/groups":
             return self._json({"groups": list_groups()})
         if u.path.startswith("/api/groups/"):
@@ -2611,7 +2798,9 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 1:
                 return self._json({"group": group})
             if len(parts) == 2 and parts[1] == "messages":
-                return self._json({"messages": get_group_history(gid)})
+                limit, before_id, after_id = _page_params(parse_qs(u.query))
+                msgs, has_more, oldest_id = get_group_history(gid, limit, before_id, after_id)
+                return self._json({"messages": msgs, "has_more": has_more, "oldest_id": oldest_id})
             if len(parts) == 2 and parts[1] == "brief":
                 return self._json({"brief": group})
             if len(parts) == 2 and parts[1] == "files":
