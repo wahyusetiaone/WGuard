@@ -1758,7 +1758,7 @@ async function openContactsModal(){
         +'<td>'+(c.last_seen?fmtEpoch(c.last_seen):'-')+'</td>'
         +'<td>'+(c.handshake?fmtEpoch(c.handshake):'-')+'</td>'
         +'<td><input id="ct-'+esc(c.id)+'" value="'+esc(c.email||'')+'" placeholder="email belum diisi" inputmode="email"></td>'
-        +'<td><button class="ghost" onclick="saveContactEmail(\''+esc(c.id)+'\')">Simpan</button></td></tr>';
+        +'<td><button class="ghost" onclick="saveContactEmail(\\''+esc(c.id)+'\\')">Simpan</button></td></tr>';
     }
     body.innerHTML=h+'</tbody></table>';
   }catch(e){err.textContent='Gagal memuat kontak.';}
