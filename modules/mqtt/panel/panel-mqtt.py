@@ -1376,6 +1376,9 @@ padding:20px;width:100%;max-width:360px}
 .ctTable th{color:#999;font-weight:600;font-size:12px}
 .ctTable input{width:100%;min-width:140px}
 .ctTable .on{color:#8fce8f}.ctTable .off{color:#777}
+.ctTable thead th{position:sticky;top:0;background:#1c1c1c;z-index:1}
+#contactsModal .box{max-height:90vh;display:flex;flex-direction:column}
+#contactsBody{overflow-y:auto;min-height:0}
 .ackline{font-size:11px;color:#888;margin-top:2px}
 #attachBar{display:none;align-items:center;gap:8px;background:#222;border:1px solid #444;
 border-radius:8px;padding:8px 10px;margin:0 0 8px;font-size:13px;color:#ccc}
