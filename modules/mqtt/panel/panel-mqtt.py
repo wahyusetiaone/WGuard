@@ -474,7 +474,9 @@ def group_brief_path(gid):
     return os.path.join(group_dir(gid), "brief.json")
 
 def group_files_dir(gid):
-    return os.path.join(group_dir(gid), "files")
+    # Workspace grup = ROOT grup (bukan lagi subfolder files/).
+    # Panel menampilkan be/, runtime/, files/, brief.json, state.json.
+    return group_dir(gid)
 
 def group_state_path(gid):
     return os.path.join(group_dir(gid), "state.json")
@@ -666,7 +668,7 @@ def get_group_history(gid, limit=LOG_PAGE_DEFAULT, before_id=None, after_id=None
              "ack_ts": r[5], "sender": r[6], "meta": _meta_parse(r[7])} for r in rows], has_more, oldest_id
 
 def group_file_path(gid, rel):
-    """Jalur file di dalam files/ grup; tolak traversal (../, absolut)."""
+    """Jalur file di dalam workspace grup; tolak traversal (../, absolut)."""
     base = os.path.realpath(group_files_dir(gid))
     target = os.path.realpath(os.path.join(base, rel))
     if target != base and not target.startswith(base + os.sep):
@@ -674,9 +676,13 @@ def group_file_path(gid, rel):
     return target
 
 def list_group_files(gid):
+    # Workspace = root grup. Lewati direktori dependensi/cache supaya
+    # listing tidak tenggelam (vonis-rag/deps berisi puluhan ribu file).
+    SKIP_DIRS = {"__pycache__", ".git", "node_modules", ".venv", "venv", "deps"}
     out = []
     root = group_files_dir(gid)
-    for dirpath, _dirs, files in os.walk(root):
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
         for fn in sorted(files):
             full = os.path.join(dirpath, fn)
             out.append({"path": os.path.relpath(full, root),
@@ -1909,7 +1915,7 @@ async function submitGroup(){
 // halaman muncul; tombol "Kembali" di kiri atas mengembalikan ke menu.
 function renderExpMenu(){
   const box=document.getElementById('expMenu');box.innerHTML='';
-  [['details','Details',SVG_INFO],['files','File',SVG_FOLDER],['members','Anggota',SVG_USERS],['settings','Settings',SVG_GEAR]].forEach(([page,label,icon])=>{
+  [['details','Details',SVG_INFO],['files','Workspace',SVG_FOLDER],['members','Anggota',SVG_USERS],['settings','Settings',SVG_GEAR]].forEach(([page,label,icon])=>{
     const row=document.createElement('div');row.className='expRow';
     const ic=document.createElement('span');ic.innerHTML=icon;ic.style.display='flex';row.appendChild(ic);
     const nm=document.createElement('span');nm.textContent=label;row.appendChild(nm);
